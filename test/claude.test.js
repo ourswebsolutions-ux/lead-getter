@@ -338,3 +338,18 @@ test('Claude’s own log about starting Lead Finder is found and its error shown
   assert.match(log.error, /closed unexpectedly/);
   assert.equal(desktop.serverLog(desktop.detect({ platform: 'linux', home: tmp(), env: {} })), null);
 });
+
+test('Windows: Claude’s Store package is found whatever its name (by name, or by its Claude settings folder)', () => {
+  const home = tmp();
+  const local = path.join(home, 'Local');
+  const roaming = path.join(home, 'Roaming');
+  fs.mkdirSync(path.join(local, 'Packages', 'AnthropicPBC.ClaudeDesktop_8wekyb3d8bbwe'), { recursive: true });
+  fs.mkdirSync(path.join(local, 'Packages', 'SomeVendor.App_1a2b', 'LocalCache', 'Roaming', 'Claude'), { recursive: true });
+  fs.mkdirSync(path.join(local, 'Packages', 'Microsoft.WindowsCalculator_8wekyb3d8bbwe', 'LocalCache', 'Roaming'), { recursive: true });
+  const w = desktop.locations({ platform: 'win32', home, env: { APPDATA: roaming, LOCALAPPDATA: local } });
+  const pkgs = w.configs.slice(1).map((f) => path.relative(path.join(local, 'Packages'), f).split(path.sep)[0]).sort();
+  assert.deepEqual(pkgs, ['AnthropicPBC.ClaudeDesktop_8wekyb3d8bbwe', 'SomeVendor.App_1a2b']);
+  const d = desktop.detect({ platform: 'win32', home, env: { APPDATA: roaming, LOCALAPPDATA: local } });
+  assert.equal(d.installed, true);
+  assert.deepEqual(d.used, [path.join(local, 'Packages', 'SomeVendor.App_1a2b', 'LocalCache', 'Roaming', 'Claude', 'claude_desktop_config.json')], 'written where Claude’s settings folder exists');
+});

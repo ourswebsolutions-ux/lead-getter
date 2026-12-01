@@ -75,16 +75,24 @@ class WhatsAppClient extends EventEmitter {
       this.set('error', { error: `WhatsApp library could not be loaded (${err.message}).` });
       return;
     }
-    const { default: makeWASocket, makeCacheableSignalKeyStore, fetchLatestBaileysVersion, DisconnectReason, Browsers } = baileys;
+    const { default: makeWASocket, makeCacheableSignalKeyStore, fetchLatestWaWebVersion, fetchLatestBaileysVersion, DisconnectReason, Browsers } = baileys;
     const auth = await useEncryptedAuthState(this.dir, this.cipher, baileys);
-    // Use WhatsApp Web's current version when it can be fetched. The key is
-    // left out otherwise: an explicit `version: undefined` would override
-    // Baileys' built-in default and break the connection.
+    // WhatsApp refuses clients that report an old version (405 "Connection
+    // Failure", no QR). The version WhatsApp Web itself serves now comes
+    // first; then Baileys' published one; else Baileys' built-in default
+    // (the key is left out: an explicit `version: undefined` would override
+    // that default and break the connection).
     const versionOpt = {};
-    try {
-      const { version } = await fetchLatestBaileysVersion();
-      if (Array.isArray(version)) versionOpt.version = version;
-    } catch {}
+    for (const fetchVersion of [fetchLatestWaWebVersion, fetchLatestBaileysVersion]) {
+      if (typeof fetchVersion !== 'function') continue;
+      try {
+        const { version } = await withTimeout(fetchVersion({}), 15_000, 'version lookup timed out');
+        if (Array.isArray(version) && version.length === 3 && version.every(Number.isInteger)) {
+          versionOpt.version = version;
+          break;
+        }
+      } catch {}
+    }
     const sock = makeWASocket({
       ...versionOpt,
       auth: { creds: auth.state.creds, keys: makeCacheableSignalKeyStore(auth.state.keys, silentLogger) },
@@ -176,6 +184,7 @@ class WhatsAppClient extends EventEmitter {
     const code = u.lastDisconnect?.error?.output?.statusCode;
     const R = this.reasons;
     this.sock = null;
+    this.lastCode = code;
     if (code === R.loggedOut || code === R.forbidden || code === R.badSession) {
       // Unlinked from the phone (or the session is unusable): remove it.
       await wipeSession(this.dir).catch(() => {});
@@ -207,7 +216,7 @@ class WhatsAppClient extends EventEmitter {
     if (this.attempt >= this.delays.length) {
       this.attempt = 0;
       this.wanted = false;
-      this.set('error', { qr: null, error: 'Could not reconnect to WhatsApp. Check the internet connection and try again.' });
+      this.set('error', { qr: null, error: this.lastCode === 405 ? 'WhatsApp refused the connection (405: it asks for a newer WhatsApp Web version). Update Lead Finder, then connect again.' : 'Could not reconnect to WhatsApp. Check the internet connection and try again.' });
       return;
     }
     const wait = this.delays[this.attempt++];

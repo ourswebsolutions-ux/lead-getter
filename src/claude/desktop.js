@@ -52,8 +52,11 @@ function locations({ platform = process.platform, env = process.env, home = requ
     const local = env.LOCALAPPDATA || path.join(home, 'AppData', 'Local');
     configs.push(path.join(roaming, 'Claude', CONFIG));
     logs.push(path.join(roaming, 'Claude', 'logs'));
+    // Claude's Store / MSIX package, whatever its name: one named after
+    // Claude or Anthropic, or any package that holds Claude's settings folder.
     for (const pkg of list(path.join(local, 'Packages'))) {
-      if (!/^(Claude|AnthropicPBC\.Claude|Anthropic\.Claude)_/i.test(pkg)) continue;
+      const claudeDir = path.join(local, 'Packages', pkg, 'LocalCache', 'Roaming', 'Claude');
+      if (!/claude|anthropic/i.test(pkg) && !exists(claudeDir)) continue;
       configs.push(path.join(local, 'Packages', pkg, 'LocalCache', 'Roaming', 'Claude', CONFIG));
       logs.push(path.join(local, 'Packages', pkg, 'LocalCache', 'Roaming', 'Claude', 'logs'));
       apps.push(path.join(local, 'Packages', pkg));
