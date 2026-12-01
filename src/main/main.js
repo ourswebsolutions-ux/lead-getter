@@ -706,6 +706,7 @@ function launchSearch({ keyword, category, websiteFilter, findEmails, withMaps, 
             store,
             signal: controller.signal,
             pages,
+            pacing: { liProfileGap: [profileGap().min * 1000, profileGap().max * 1000] },
             recovery: recoveryFor(LINKEDIN_TABS),
             diagnose,
             emit,
@@ -851,8 +852,21 @@ function contactOutInstalled() {
   return contactOutCache.list;
 }
 
+// My connections and Page link: the break before the next profile is
+// opened, in seconds, a random value from min to max (equal: always that).
+// Default 30-50 s.
+const GAP_LIMITS = { min: 5, max: 3600 };
+function cleanGap(min, max) {
+  const lo = Math.min(GAP_LIMITS.max, Math.max(GAP_LIMITS.min, parseInt(min, 10) || 30));
+  return { min: lo, max: Math.min(GAP_LIMITS.max, Math.max(lo, parseInt(max, 10) || lo)) };
+}
+function profileGap() {
+  const g = store.getState('linkedinProfileGap');
+  return g && typeof g === 'object' ? cleanGap(g.min, g.max) : { min: 30, max: 50 };
+}
+
 function linkedinSettings() {
-  return { modes: linkedinModes(), linkPages: linkPages(), contact: contactSettings(), datasets: store.contactDatasets() };
+  return { modes: linkedinModes(), linkPages: linkPages(), profileGap: profileGap(), contact: contactSettings(), datasets: store.contactDatasets() };
 }
 
 function setLinkedInSettings(raw) {
@@ -868,6 +882,12 @@ function setLinkedInSettings(raw) {
     const from = Math.min(100, Math.max(1, parseInt(raw.linkPages.from, 10) || 1));
     const to = Math.min(100, Math.max(from, parseInt(raw.linkPages.to, 10) || from));
     store.setState('linkedinLinkPages', { from, to });
+  }
+  if (raw.profileGap && typeof raw.profileGap === 'object') {
+    const lo = parseInt(raw.profileGap.min, 10);
+    const hi = parseInt(raw.profileGap.max, 10);
+    if (!Number.isFinite(lo) || lo < GAP_LIMITS.min || lo > GAP_LIMITS.max || (Number.isFinite(hi) && (hi < GAP_LIMITS.min || hi > GAP_LIMITS.max))) return { ok: false, error: `Gap between profiles: ${GAP_LIMITS.min} to ${GAP_LIMITS.max} seconds.` };
+    store.setState('linkedinProfileGap', cleanGap(lo, hi));
   }
   if (raw.contact && typeof raw.contact === 'object') {
     const url = String(raw.contact.verifierUrl ?? contactSettings().verifierUrl).trim();

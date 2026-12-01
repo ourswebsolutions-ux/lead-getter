@@ -160,3 +160,19 @@ test('My connections: a random 30-50 second break before each next profile (none
   assert.ok(new Set(gaps).size > 1, 'random, not always the same');
   assert.ok(statuses.some((m) => /break: next profile in (3\d|4\d|50) s/.test(m)), 'the break is shown');
 });
+
+test('My connections: the gap set by the user (the same number twice) is used exactly', { skip: !exe && 'Google Chrome not installed' }, async (t) => {
+  const gaps = [];
+  const { outcome, statuses, visited } = await run(t, {
+    pacing: { liProfileGap: [12_000, 12_000] },
+    onSession: (session) => {
+      const delay = session.delay.bind(session);
+      session.delay = (ms) => (ms >= 10_000 ? (gaps.push(ms), Promise.resolve()) : delay(ms));
+    },
+  });
+  assert.equal(outcome.state, 'done', outcome.message);
+  const opened = visited.filter((u) => /^\/in\/[^/]+\/?$/.test(u)).length;
+  assert.equal(gaps.length, opened - 1);
+  assert.ok(gaps.every((ms) => ms === 12_000), gaps.join(', '));
+  assert.ok(statuses.some((m) => /break: next profile in 12 s/.test(m)));
+});

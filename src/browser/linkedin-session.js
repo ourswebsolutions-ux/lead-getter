@@ -334,7 +334,7 @@ class LinkedInSession extends SearchSession {
     this.connProgress(`pages ${from}${to > from ? `–${to}` : ''} of the link done`);
   }
 
-  // A random break (30-50 s) after a profile was opened, before the next one
+  // A random break (Gap between profiles, 30-50 s unless set) after a profile was opened, before the next one
   // is: LinkedIn sees a person's pace, not a burst. Nothing waits before the
   // first profile, or after one that was skipped (already a lead).
   async profileGap() {

@@ -979,7 +979,7 @@ export default function App({ onLock }) {
 
   async function changeLinkedIn(next) {
     const res = await api.setLinkedInSettings(next).catch((e) => ({ ok: false, error: e.message }));
-    if (res.ok) setLiSettings({ modes: res.modes, linkPages: res.linkPages, contact: res.contact, datasets: res.datasets || [] });
+    if (res.ok) setLiSettings({ modes: res.modes, linkPages: res.linkPages, profileGap: res.profileGap, contact: res.contact, datasets: res.datasets || [] });
     else notify({ type: 'error', text: res.error });
   }
 
@@ -1000,17 +1000,36 @@ export default function App({ onLock }) {
     return changeLinkedIn({ linkPages: { from, to } });
   }
 
+  // My connections / Page link: seconds before the next profile is opened
+  // (a random value from..to; the same number twice: always that), saved when a field is left.
+  const [gapMin, setGapMin] = useState(30);
+  const [gapMax, setGapMax] = useState(50);
+  useEffect(() => {
+    if (liSettings.profileGap) {
+      setGapMin(liSettings.profileGap.min);
+      setGapMax(liSettings.profileGap.max);
+    }
+  }, [liSettings.profileGap?.min, liSettings.profileGap?.max]);
+  function saveProfileGap() {
+    const min = Math.min(3600, Math.max(5, parseInt(gapMin, 10) || 30));
+    const max = Math.min(3600, Math.max(min, parseInt(gapMax, 10) || min));
+    setGapMin(min);
+    setGapMax(max);
+    if (min === liSettings.profileGap?.min && max === liSettings.profileGap?.max) return;
+    return changeLinkedIn({ profileGap: { min, max } });
+  }
+
   async function importContacts() {
     const res = await api.importContacts().catch((e) => ({ ok: false, error: e.message }));
     if (res.canceled) return;
     if (!res.ok) return notify({ type: 'error', text: res.error });
-    setLiSettings({ modes: res.modes, linkPages: res.linkPages, contact: res.contact, datasets: res.datasets || [] });
+    setLiSettings({ modes: res.modes, linkPages: res.linkPages, profileGap: res.profileGap, contact: res.contact, datasets: res.datasets || [] });
     notify({ type: 'ok', text: `Imported ${res.imported} contact${res.imported === 1 ? '' : 's'} from "${res.dataset}"${res.skipped ? ` (${res.skipped} rows without a name or email skipped)` : ''}.` });
   }
 
   async function deleteDataset(name) {
     const res = await api.deleteContactDataset(name).catch((e) => ({ ok: false, error: e.message }));
-    if (res.ok) setLiSettings({ modes: res.modes, linkPages: res.linkPages, contact: res.contact, datasets: res.datasets || [] });
+    if (res.ok) setLiSettings({ modes: res.modes, linkPages: res.linkPages, profileGap: res.profileGap, contact: res.contact, datasets: res.datasets || [] });
     else notify({ type: 'error', text: res.error });
   }
 
@@ -1342,6 +1361,18 @@ export default function App({ onLock }) {
                   <span>{label}</span>
                 </label>
               ))}
+              {(liSettings.modes.connections || liSettings.modes.link) && (
+                <>
+                  <span className="li-sep" aria-hidden="true" />
+                  <span className="li-gap" role="group" aria-label="Gap between profiles" title="How long Lead Finder waits after one profile before it opens the next (My connections and Page link), in seconds: a random time between the two numbers. The same number twice: always that long. 5 to 3600 seconds.">
+                    <span>Gap between profiles</span>
+                    <input type="number" min={5} max={3600} value={gapMin} disabled={active} aria-label="Gap from (seconds)" onChange={(e) => setGapMin(e.target.value)} onBlur={saveProfileGap} />
+                    <span className="muted">to</span>
+                    <input type="number" min={5} max={3600} value={gapMax} disabled={active} aria-label="Gap to (seconds)" onChange={(e) => setGapMax(e.target.value)} onBlur={saveProfileGap} />
+                    <span className="muted">sec</span>
+                  </span>
+                </>
+              )}
               {liSettings.modes.people && (
                 <>
                   <span className="li-sep" aria-hidden="true" />
