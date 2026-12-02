@@ -66,8 +66,14 @@ class WhatsAppAccounts extends EventEmitter {
     if (number && id !== PRIMARY) {
       const twin = [...this.clients].find(([other, c]) => other !== id && c.state === 'open' && c.account?.id === number);
       if (twin) {
-        client.error = `This WhatsApp (+${number}) is already connected in Lead Finder.`;
-        client.logout().catch(() => {});
+        // Said after the unlinking, which clears the error.
+        client
+          .logout()
+          .catch(() => {})
+          .then(() => {
+            client.error = `This WhatsApp (+${number}) is already connected in Lead Finder.`;
+            this.emit('change', this.list());
+          });
       }
     }
     this.emit('change', this.list());

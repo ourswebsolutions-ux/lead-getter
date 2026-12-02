@@ -200,6 +200,15 @@ class OutreachStore {
     return this.db.prepare('SELECT * FROM outreach_campaigns ORDER BY created_at, id').all().map(toCampaign);
   }
 
+  renameCampaign(id, name) {
+    this.db.prepare('UPDATE outreach_campaigns SET name = ? WHERE id = ?').run(name, id);
+  }
+
+  // No longer a category's campaign.
+  releaseCampaign(id) {
+    this.db.prepare('UPDATE outreach_campaigns SET category = NULL WHERE id = ?').run(id);
+  }
+
   saveCampaign(c, now = Date.now()) {
     this.db
       .prepare('UPDATE outreach_campaigns SET name = ?, config = ?, status = ?, pause_reason = ?, next_due_at = ?, current_phone = ?, failures = ?, updated_at = ? WHERE id = ?')

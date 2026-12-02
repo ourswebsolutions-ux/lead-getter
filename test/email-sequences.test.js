@@ -306,3 +306,18 @@ test('Settings are checked; a copy keeps the sequence; account switches and dail
   assert.equal(h.campaigns.summary(id2).waiting, 'daily_limit');
   assert.equal(h.accounts.setLimits(h.acc.id, { dailyLimit: 0 }).ok, false);
 });
+
+test('a renamed category renames its email campaign; a deleted one releases it', async (t) => {
+  const x = await setup(t);
+  const c = x.campaigns;
+  const { id } = c.categoryCampaign('1', 'Garments');
+  c.syncCategoryNames(new Map([['1', 'Clothing']]));
+  assert.equal(c.summary(id).name, 'Clothing · email');
+  assert.ok(c.update(id, { name: 'Spring offer' }).ok);
+  c.syncCategoryNames(new Map([['1', 'Fashion']]));
+  assert.equal(c.summary(id).name, 'Spring offer');
+  assert.equal(c.summary(id).ownName, true);
+  c.syncCategoryNames(new Map());
+  assert.equal(c.summary(id).category, null);
+  assert.notEqual(c.categoryCampaign('1', 'Dentists').id, id);
+});

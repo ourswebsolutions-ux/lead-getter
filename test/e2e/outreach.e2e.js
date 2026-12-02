@@ -98,6 +98,7 @@ test('WhatsApp outreach: no Chats tab, campaign, replies, restart', { timeout: 9
   const { DEFAULT_TEMPLATES } = require('../../src/whatsapp/templates');
   assert.equal((await stateOf(cid)).config.templates.length, 1);
   assert.ok((await win.evaluate(([i, t]) => window.leadFinder.outreachConfigure(i, { templates: t }), [cid, DEFAULT_TEMPLATES])).ok);
+  await win.waitForTimeout(1000); // the settings form takes over the change
   await tab('Contacts');
   assert.equal(await out.getByRole('button', { name: 'Add verified leads' }).count(), 0, 'no manual selection');
   await tab('Settings');
@@ -118,6 +119,7 @@ test('WhatsApp outreach: no Chats tab, campaign, replies, restart', { timeout: 9
   await sw().click();
   await tab('Contacts');
   await win.waitForFunction(() => document.querySelectorAll('.campaign-contacts tbody tr').length === 2, null, { timeout: 15_000 });
+  await out.getByRole('button', { name: 'Start campaign' }).click(); // ON alone sends nothing
   const rows = out.locator('.campaign-contacts tbody tr');
   const nameOf = async (phone) => rows.filter({ hasText: phone }).locator('input.name-edit').inputValue();
   assert.equal(await nameOf('+923001234567'), 'Zahid');

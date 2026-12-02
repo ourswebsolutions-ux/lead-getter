@@ -342,7 +342,7 @@ function CategoryCampaigns({ overview, cats, selected, onSelect, onToggle, toggl
               {c ? check(c.id) : <span className="or-check" />}
               <button type="button" className="or-item-main campaign-item" onClick={() => onSelect(r.key, c)} aria-current={Boolean(c && selected === c.id)}>
                 <span className="or-item-top">
-                  <strong className="campaign-item-name">{r.name}</strong>
+                  <strong className="campaign-item-name">{c?.ownName ? c.name : r.name}</strong>
                   <span className={`or-status st-${display}`}>
                     <span className="or-dot" />
                     {DISPLAY[display]}

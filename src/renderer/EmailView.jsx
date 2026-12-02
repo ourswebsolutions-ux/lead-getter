@@ -1791,7 +1791,7 @@ function CategoryCampaigns({ list, selected, onOpen, onToggle, toggling }) {
           return (
             <li key={c.key} className={selected && c.campaign?.id === selected ? 'on' : ''}>
               <button type="button" className="em-cat-main" onClick={() => onOpen(c)}>
-                <span className="em-c-name">{c.name}</span>
+                <span className="em-c-name">{c.campaign?.ownName ? c.campaign.name : c.name}</span>
                 <span className="em-c-meta">
                   {c.withEmail} with email · {c.notEmailed} not emailed{c.campaign?.counts.sent ? ` · ${c.campaign.counts.sent} sent` : ''}
                   {c.campaign?.aiWrite ? ' · AI' : ''}

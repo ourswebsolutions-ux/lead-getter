@@ -354,6 +354,11 @@ function sendActivation() {
     wa?.disconnect().catch(() => {});
     waAccounts?.disconnectAll().catch(() => {});
   }
+  // The plan is active again: every linked account comes back by itself.
+  if (lastActivationState && lastActivationState !== 'active' && st.state === 'active') {
+    wa?.hasSession().then((has) => has && wa.connect()).catch(() => {});
+    waAccounts?.reconnectSaved().catch(() => {});
+  }
   lastActivationState = st.state;
   if (leadQuota) send('quota:state', leadQuota.status());
   send('activation:status', st);
@@ -390,7 +395,10 @@ async function verifyActivation(code, plan) {
   if (typeof code !== 'string' || code.length > 20 || typeof plan !== 'string') return { ok: false, error: 'Enter the 6-digit code.' };
   const r = await activation.verify(code, plan);
   const status = sendActivation();
-  if (r.ok && wa) wa.hasSession().then((has) => has && wa.connect()).catch(() => {});
+  if (r.ok) {
+    wa?.hasSession().then((has) => has && wa.connect()).catch(() => {});
+    waAccounts?.reconnectSaved().catch(() => {});
+  }
   return { ...r, status };
 }
 
@@ -1373,6 +1381,17 @@ function waLastMessage(leadId) {
 
 // --- categories ------------------------------------------------------------------
 
+// Category campaigns carry their category's current name (unless the user
+// gave them a name of their own). Those whose category is gone (deleted or
+// merged) are released: a new category may get its id, and would get its
+// old campaign with it.
+function syncCampaignNames() {
+  const { categories } = store.listCategories();
+  const names = new Map([...categories.map((c) => [String(c.id), c.name]), ['none', 'Uncategorized']]);
+  outreach?.syncCategoryNames(names);
+  email?.campaigns.syncCategoryNames(names);
+}
+
 async function renameCategory(id, name) {
   if (!Number.isInteger(id) || id <= 0 || typeof name !== 'string') return { ok: false, error: 'Invalid category.' };
   let res = store.renameCategory(id, name);
@@ -1389,6 +1408,7 @@ async function renameCategory(id, name) {
     if (response !== 0) return { ok: false, canceled: true };
     res = store.renameCategory(id, name, { merge: true });
   }
+  syncCampaignNames();
   return { ok: true, ...res };
 }
 
@@ -1408,7 +1428,9 @@ async function deleteCategory(id) {
       : 'It has no leads.',
   });
   if (response !== 0) return { ok: false, canceled: true };
-  return { ok: true, ...store.deleteCategory(id) };
+  const res = store.deleteCategory(id);
+  syncCampaignNames();
+  return { ok: true, ...res };
 }
 
 async function confirmDelete(message, detail) {
@@ -2328,6 +2350,11 @@ app.whenReady().then(() => {
 
   initAutopilot();
   initEmailAndAI();
+  try {
+    syncCampaignNames();
+  } catch (err) {
+    autoLog(`campaign names not updated: ${err.message}`);
+  }
   // Started at sign-in: the window opens (the work is resumed in the
   // background either way), and comes to the front when the PC is unlocked.
   createWindow({ show: true });

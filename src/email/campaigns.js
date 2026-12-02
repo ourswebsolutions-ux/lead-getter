@@ -454,6 +454,8 @@ class EmailCampaigns extends EventEmitter {
       const n = String(patch.name || '').trim().slice(0, 80);
       if (!n) return { ok: false, error: 'Give the campaign a name.' };
       fields.name = n;
+      // A name the user typed stays when the category is renamed.
+      if (n !== c.name) config.ownName = true;
     }
     if (patch.accountId !== undefined && patch.accountId !== null) {
       if (!this.accounts.get(String(patch.accountId))) return { ok: false, error: 'That email account does not exist.' };
@@ -1614,6 +1616,32 @@ class EmailCampaigns extends EventEmitter {
     return { ok: true, id: r.id };
   }
 
+  // names: Map(category key -> name now). A renamed category renames its
+  // campaign, unless the user named the campaign (config.ownName).
+  syncCategoryNames(names) {
+    for (const id of this.ids()) {
+      const c = this.row(id);
+      if (!c.category) continue;
+      if (!names.has(c.category)) {
+        this.releaseCategory(c.category);
+        continue;
+      }
+      const name = `${names.get(c.category)} · email`.slice(0, 80);
+      if (c.name === name || c.config.ownName) continue;
+      this.setFields(id, { name });
+      this.emit('change', { id });
+    }
+  }
+
+  // Its category is gone: stopped, kept under "Other campaigns".
+  releaseCategory(key) {
+    const c = this.campaignForCategory(key);
+    if (!c) return;
+    this.db.prepare('UPDATE email_campaigns SET category = NULL WHERE id = ?').run(c.id);
+    if (['running', 'paused'].includes(c.status)) this.stop(c.id);
+    this.emit('change', { id: c.id });
+  }
+
   // Every category with leads that have an email: { key, name, withEmail, notEmailed, campaign }.
   categoryStats(categories) {
     const leads = this.leads({});
@@ -1935,6 +1963,7 @@ class EmailCampaigns extends EventEmitter {
       accountIds: senders.map((x) => x.id),
       senders,
       category: c.category,
+      ownName: Boolean(c.config.ownName),
       aiWrite: Boolean(c.config.aiWrite),
       writer: ['claude', 'desktop'].includes(c.config.writer) ? c.config.writer : 'api',
       claude: this.byDesktop(c) || this.byClaudeAPI(c) ? this.claudeCounts(c) : null,

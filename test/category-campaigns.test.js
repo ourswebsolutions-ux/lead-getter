@@ -299,3 +299,59 @@ test('uncategorized leads have their own switch; statuses OFF / Running / Paused
   assert.equal(view().display, 'off');
   assert.equal(w.o.categoryCampaign('none', 'Uncategorized'), r.id, 'one campaign per category');
 });
+
+test('a renamed category renames its campaign (not one the user named); a deleted one releases and stops it', () => {
+  const { o, db, cats } = world();
+  const names = () => new Map([...db.listCategories().categories.map((c) => [String(c.id), c.name]), ['none', 'Uncategorized']]);
+  const g = o.setCategoryEnabled(cats.garments.id, 'Garments', true).id;
+  const r = o.categoryCampaign(cats.restaurants.id, 'Restaurants');
+  assert.ok(o.configure(r, { name: 'My food list' }).ok);
+  db.renameCategory(cats.garments.id, 'Clothing');
+  db.renameCategory(cats.restaurants.id, 'Food');
+  o.syncCategoryNames(names());
+  assert.equal(o.snapshot(g).name, 'Clothing');
+  assert.equal(o.snapshot(g).status, 'paused', 'only the name changes');
+  assert.equal(o.snapshot(r).name, 'My food list');
+  assert.equal(o.overview().campaigns.find((c) => c.id === r).ownName, true);
+
+  // SQLite gives a deleted category's id to the next one.
+  db.deleteCategory(cats.restaurants.id);
+  o.syncCategoryNames(names());
+  const next = db.ensureCategory('Dentists');
+  assert.notEqual(o.categoryCampaign(next.id, 'Dentists'), r, 'a new category never gets an old campaign');
+  assert.equal(o.snapshot(r).category, null);
+  db.deleteCategory(cats.garments.id);
+  o.syncCategoryNames(names());
+  assert.equal(o.snapshot(g).status, 'stopped');
+});
+
+test('paused while the AI writes: nothing is sent and the campaign stays paused; a rename during a send is kept', async () => {
+  const { o, db, cats, lead, sent, transport } = world();
+  lead('Alpha Garments', '0300 1112223', cats.garments);
+  const id = o.categoryCampaign(cats.garments.id, 'Garments');
+  assert.ok(o.configure(id, { test: false, aiWrite: true, aiPrompt: 'Offer a website.', quietStart: 0, quietEnd: 0 }).ok);
+  o.setCategoryEnabled(cats.garments.id, 'Garments', true);
+  let release;
+  o.writer = () => new Promise((r) => (release = () => r('Hello from us.')));
+  const r = await o.start(id, { acknowledge: true });
+  assert.ok(r.ok, r.error);
+  const t1 = o.tick();
+  while (!release) await new Promise((res) => setTimeout(res, 2));
+  o.pause(id);
+  release();
+  await t1;
+  assert.equal(sent.length, 0);
+  assert.equal(o.snapshot(id).status, 'paused');
+
+  o.writer = async () => 'Hello from us.';
+  transport.hang = true;
+  o.resume(id);
+  const t2 = o.tick();
+  while (!transport.release) await new Promise((res) => setTimeout(res, 2));
+  db.renameCategory(cats.garments.id, 'Clothing');
+  o.syncCategoryNames(new Map([[String(cats.garments.id), 'Clothing']]));
+  transport.release();
+  await t2;
+  assert.equal(sent.length, 1);
+  assert.equal(o.snapshot(id).name, 'Clothing');
+});

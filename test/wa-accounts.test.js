@@ -37,6 +37,7 @@ class FakeClient extends EventEmitter {
   async logout() {
     this.session = false;
     this.account = null;
+    this.error = null; // as the real client
     this.set('logged_out');
   }
   async hasSession() {
@@ -110,6 +111,7 @@ test('the same WhatsApp number cannot be linked twice', async () => {
   const { accounts, primary } = setup(['923000000001']);
   await primary.connect();
   const a = await accounts.add();
+  await new Promise((r) => setTimeout(r, 5));
   const row = accounts.list().find((x) => x.id === a.id);
   assert.equal(row.state, 'logged_out');
   assert.match(row.error, /already connected/);

@@ -29,6 +29,15 @@ const silentLogger = {
   fatal() {},
 };
 
+// Did WhatsApp itself end the link? Only its own answer counts. Baileys gives
+// code 500 ("badSession") to every error it does not know and a refused
+// websocket its HTTP status (a proxy's or firewall's 401 / 403): the phone
+// still shows the device as linked then, so the session is kept.
+function unlinkedBy(error, R) {
+  const code = error?.output?.statusCode;
+  return (code === R.loggedOut || code === R.forbidden) && !/^WebSocket Error/.test(error?.message || '');
+}
+
 class WhatsAppClient extends EventEmitter {
   // dir: session folder; cipher: { encrypt, decrypt };
   // loadBaileys: () => Promise<module> (injected for tests).
@@ -46,6 +55,9 @@ class WhatsAppClient extends EventEmitter {
     this.attempt = 0;
     this.timer = null;
     this.wanted = false; // the user asked to be connected
+    this.auth = null; // the open session's files
+    this.gen = 0; // counts disconnects and unlinks: a connect started before one is dropped
+    this.opening = null; // the connect under way
   }
 
   snapshot() {
@@ -62,10 +74,21 @@ class WhatsAppClient extends EventEmitter {
     return hasSession(this.dir);
   }
 
+  // One connection at a time: two with the same session make WhatsApp end
+  // one of them ("opened somewhere else") and can damage its keys.
   async connect() {
     this.wanted = true;
     clearTimeout(this.timer);
-    if (this.sock && (this.state === 'open' || this.state === 'connecting' || this.state === 'qr')) return;
+    if (this.opening) return this.opening;
+    if (this.sock) return;
+    const p = this.open(this.gen).finally(() => {
+      if (this.opening === p) this.opening = null;
+    });
+    this.opening = p;
+    return p;
+  }
+
+  async open(gen) {
     this.set(this.attempt ? 'reconnecting' : 'connecting', { error: null });
     let baileys;
     try {
@@ -76,7 +99,15 @@ class WhatsAppClient extends EventEmitter {
       return;
     }
     const { default: makeWASocket, makeCacheableSignalKeyStore, fetchLatestWaWebVersion, fetchLatestBaileysVersion, DisconnectReason, Browsers } = baileys;
-    const auth = await useEncryptedAuthState(this.dir, this.cipher, baileys);
+    let auth;
+    try {
+      auth = await useEncryptedAuthState(this.dir, this.cipher, baileys);
+    } catch (err) {
+      if (gen !== this.gen) return;
+      this.wanted = false;
+      this.set('error', { qr: null, error: err.code === 'session_unreadable' ? 'The saved WhatsApp login could not be read (is the system keychain locked?). The account is still linked: unlock it or restart Lead Finder, then connect again.' : `The WhatsApp session could not be opened (${err.message}).` });
+      return;
+    }
     // WhatsApp refuses clients that report an old version (405 "Connection
     // Failure", no QR). The version WhatsApp Web itself serves now comes
     // first; then Baileys' published one; else Baileys' built-in default
@@ -93,6 +124,8 @@ class WhatsAppClient extends EventEmitter {
         }
       } catch {}
     }
+    if (gen !== this.gen) return; // disconnected or unlinked meanwhile
+    this.auth = auth;
     const sock = makeWASocket({
       ...versionOpt,
       auth: { creds: auth.state.creds, keys: makeCacheableSignalKeyStore(auth.state.keys, silentLogger) },
@@ -185,11 +218,12 @@ class WhatsAppClient extends EventEmitter {
     const R = this.reasons;
     this.sock = null;
     this.lastCode = code;
-    if (code === R.loggedOut || code === R.forbidden || code === R.badSession) {
-      // Unlinked from the phone (or the session is unusable): remove it.
-      await wipeSession(this.dir).catch(() => {});
+    if (unlinkedBy(u.lastDisconnect.error, R)) {
+      // Unlinked from the phone: the session is of no more use.
       this.wanted = false;
       this.attempt = 0;
+      this.gen++;
+      await this.wipe();
       this.set('logged_out', { account: null, qr: null, error: code === R.loggedOut ? null : 'WhatsApp ended this session. Link the device again.' });
       return;
     }
@@ -206,27 +240,40 @@ class WhatsAppClient extends EventEmitter {
     }
     if (code === R.restartRequired) {
       // Normal right after pairing: reconnect at once.
-      this.connect();
+      this.connect().catch(() => {});
       return;
     }
     if (!this.wanted) {
       this.set('disconnected', { qr: null });
       return;
     }
-    if (this.attempt >= this.delays.length) {
+    // A linked account keeps trying (the last wait again and again): after a
+    // long outage or sleep it comes back by itself.
+    if (this.attempt >= this.delays.length && !auth.isRegistered()) {
       this.attempt = 0;
       this.wanted = false;
       this.set('error', { qr: null, error: this.lastCode === 405 ? 'WhatsApp refused the connection (405: it asks for a newer WhatsApp Web version). Update Lead Finder, then connect again.' : 'Could not reconnect to WhatsApp. Check the internet connection and try again.' });
       return;
     }
-    const wait = this.delays[this.attempt++];
-    this.set('reconnecting', { qr: null, error: `Connection lost. Retrying in ${Math.round(wait / 1000)}s.` });
-    this.timer = setTimeout(() => this.wanted && this.connect(), wait);
+    const wait = this.delays[Math.min(this.attempt++, this.delays.length - 1)];
+    const why = code === 405 ? 'WhatsApp asks for a newer version (405): check for a Lead Finder update.' : 'Connection lost (the account is still linked).';
+    this.set('reconnecting', { qr: null, error: `${why} Retrying in ${Math.round(wait / 1000)}s.` });
+    this.timer = setTimeout(() => this.wanted && this.connect().catch(() => {}), wait);
+  }
+
+  // Deletes the session; nothing still being written can bring it back.
+  async wipe() {
+    const auth = this.auth;
+    this.auth = null;
+    await auth?.close();
+    await wipeSession(this.dir).catch(() => {});
   }
 
   // Close the connection; the linked session is kept for next time.
   async disconnect() {
     this.wanted = false;
+    this.gen++;
+    this.opening = null;
     clearTimeout(this.timer);
     const s = this.sock;
     this.sock = null;
@@ -235,14 +282,28 @@ class WhatsAppClient extends EventEmitter {
   }
 
   // Unlink this device from the WhatsApp account and delete the session.
+  // Not connected, WhatsApp cannot be told: the phone keeps listing the device.
   async logout() {
+    const linked = this.state === 'open' || this.auth?.isRegistered() || (!this.auth && (await this.hasSession()));
     this.wanted = false;
+    this.gen++;
+    this.opening = null;
     clearTimeout(this.timer);
     const s = this.sock;
+    const online = this.state === 'open';
     this.sock = null;
-    if (s) await s.logout().catch(() => {});
-    await wipeSession(this.dir);
-    this.set('logged_out', { account: null, qr: null, error: null });
+    let told = false;
+    if (s) {
+      try {
+        await withTimeout(s.logout(), 10_000, 'WhatsApp did not answer in time');
+        told = online;
+      } catch {
+        await Promise.resolve(s.end(undefined)).catch(() => {});
+      }
+    }
+    await this.wipe();
+    this.attempt = 0;
+    this.set('logged_out', { account: null, qr: null, error: linked && !told ? 'Unlinked here, but WhatsApp could not be told. On the phone, open Linked devices and remove Lead Finder.' : null });
   }
 
   requireOpen() {

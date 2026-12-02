@@ -328,6 +328,32 @@ class Outreach extends EventEmitter {
     return id;
   }
 
+  // names: Map(category key -> name now). A renamed category renames its
+  // campaign, unless the user named the campaign (config.ownName).
+  syncCategoryNames(names) {
+    for (const c of this.store.campaigns()) {
+      if (!c.category) continue;
+      if (!names.has(c.category)) {
+        this.releaseCategory(c.category);
+        continue;
+      }
+      const name = names.get(c.category).slice(0, 60);
+      if (c.name === name || c.config.ownName) continue;
+      this.store.renameCampaign(c.id, name);
+      this.emit('change', { id: c.id });
+    }
+  }
+
+  // Its category is gone: stopped, kept under "Other campaigns".
+  releaseCategory(category) {
+    const c = this.store.campaignForCategory(category);
+    if (!c) return;
+    if (c.status !== 'stopped') this.stop(c.id);
+    this.waiting.delete(c.id);
+    this.store.releaseCampaign(c.id);
+    this.emit('change', { id: c.id });
+  }
+
   setCategoryEnabled(category, name, on, opts = {}) {
     const id = this.categoryCampaign(category, name);
     if (!on) {
@@ -470,6 +496,8 @@ class Outreach extends EventEmitter {
     const name = patch.name !== undefined ? String(patch.name).trim().slice(0, 60) : st.name;
     if (!name) return { ok: false, error: 'Give the campaign a name.' };
     delete config.name;
+    // A name the user typed stays when the category is renamed.
+    config.ownName = name !== st.name ? true : Boolean(st.config.ownName);
     if (st.config.test && !config.test) this.store.clearTest(id, stagesOf(config)); // switching to live: forget simulated progress
     // Fewer messages than a contact already got: their sequence is complete.
     for (const c of this.store.contacts(id)) if (c.state === 'active' && c.stage >= stagesOf(config)) this.store.setContact(id, c.phone, { state: 'done' }, this.clock());
@@ -849,6 +877,7 @@ class Outreach extends EventEmitter {
   keepLatestStatus(st) {
     const latest = this.load(st.id);
     if (!latest) return false;
+    st.name = latest.name; // its category may have been renamed meanwhile
     if (latest.status !== 'running') {
       st.status = latest.status;
       st.pauseReason = latest.pauseReason;
@@ -888,6 +917,8 @@ class Outreach extends EventEmitter {
         return;
       }
     }
+    // Paused, stopped or deleted while the AI wrote: nothing is sent.
+    if (aiText != null && (!this.keepLatestStatus(st) || st.status !== 'running')) return;
     const { variant, text } = aiText != null ? { variant: null, text: withLinks(aiText, cfg.links) } : this.compose(st, contact, stage);
     const sendId = this.store.reserve({ campaignId: id, campaignName: st.name, phone: contact.phone, stage, variant, body: text, test: cfg.test, day, now });
     if (sendId === null) {
@@ -1052,7 +1083,7 @@ class Outreach extends EventEmitter {
     // are still picked up).
     const display = c.status === 'stopped' ? 'off' : c.status === 'paused' ? 'paused' : !work && c.category ? 'completed' : 'running';
     const cfg = this.load(c.id).config;
-    return { id: c.id, name: c.name, category: c.category, status: c.status, display, pauseReason: c.pauseReason, test: Boolean(cfg.test), accountId: cfg.accountId, interval: cfg.interval, nextDueAt: c.nextDueAt || null, contacts: contacts.length, counts, waiting, retriesDue: contacts.filter((x) => x.state === 'failed' && x.retryAt && x.retryAt <= now).length };
+    return { id: c.id, name: c.name, ownName: Boolean(cfg.ownName), category: c.category, status: c.status, display, pauseReason: c.pauseReason, test: Boolean(cfg.test), accountId: cfg.accountId, interval: cfg.interval, nextDueAt: c.nextDueAt || null, contacts: contacts.length, counts, waiting, retriesDue: contacts.filter((x) => x.state === 'failed' && x.retryAt && x.retryAt <= now).length };
   }
 
   overview() {

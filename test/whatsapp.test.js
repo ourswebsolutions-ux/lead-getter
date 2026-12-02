@@ -139,6 +139,101 @@ test('logged out from the phone: session deleted, no reconnect', async () => {
   assert.equal(fake.sockets.length, 1);
 });
 
+// A linked account: its creds are saved as registered.
+async function linked(fake) {
+  const dir = tmp();
+  const a = await useEncryptedAuthState(dir, cipher, fake.mod);
+  a.state.creds.me = { id: '923001112223:5@s.whatsapp.net' };
+  await a.saveCreds();
+  const x = client(fake, dir);
+  await x.c.connect();
+  fake.open(fake.sockets[0]);
+  await until(() => x.c.state === 'open');
+  return x;
+}
+const drop = (sock, code, message) => sock.ev.emit('connection.update', { connection: 'close', lastDisconnect: { error: { message, output: { statusCode: code } } } });
+
+test('only WhatsApp itself unlinks: unknown errors (500) and a proxy refusing the websocket (401, 403) keep the session and reconnect', async () => {
+  for (const [code, message] of [[500, 'Stream Errored (unknown)'], [500, 'WebSocket Error (boom)'], [401, 'WebSocket Error (Unexpected server response: 401)'], [403, 'WebSocket Error (Unexpected server response: 403)']]) {
+    const fake = fakeBaileys();
+    const { c, dir } = await linked(fake);
+    drop(fake.sockets[0], code, message);
+    await until(() => fake.sockets.length === 2);
+    assert.ok(fs.existsSync(path.join(dir, 'creds.enc')), `${code} ${message}: session kept`);
+    fake.open(fake.sockets[1]);
+    await until(() => c.state === 'open');
+    await c.disconnect();
+  }
+  const fake = fakeBaileys();
+  const { c, dir } = await linked(fake);
+  drop(fake.sockets[0], 401, 'Stream Errored (conflict)');
+  await until(() => c.state === 'logged_out');
+  assert.equal(fs.existsSync(dir), false);
+});
+
+test('a linked account keeps reconnecting after more failures than the waits', async () => {
+  const fake = fakeBaileys();
+  const { c } = await linked(fake);
+  for (let i = 0; i < 6; i++) {
+    fake.close(fake.sockets[i], fake.DisconnectReason.connectionLost);
+    await until(() => fake.sockets.length === i + 2);
+  }
+  fake.open(fake.sockets[6]);
+  await until(() => c.state === 'open');
+  await c.disconnect();
+});
+
+test('one connection at a time, also while reconnecting; a disconnect drops a connect under way', async () => {
+  const fake = fakeBaileys();
+  const { c } = client(fake);
+  await Promise.all([c.connect(), c.connect(), c.connect()]);
+  assert.equal(fake.sockets.length, 1);
+  fake.open(fake.sockets[0]);
+  await until(() => c.state === 'open');
+  fake.close(fake.sockets[0], fake.DisconnectReason.connectionLost);
+  await until(() => fake.sockets.length === 2);
+  await c.connect();
+  assert.equal(fake.sockets.length, 2, 'the reconnecting one is not doubled');
+  await c.disconnect();
+  const p = c.connect();
+  await c.disconnect();
+  await p;
+  assert.equal(fake.sockets.length, 2);
+  assert.equal(c.state, 'disconnected');
+});
+
+test('an unreadable saved login is an error: never replaced, no QR', async () => {
+  const fake = fakeBaileys();
+  const { c, dir } = await linked(fake);
+  await c.disconnect();
+  const before = fs.readFileSync(path.join(dir, 'creds.enc'));
+  const locked = new WhatsAppClient({ dir, cipher: { encrypt: cipher.encrypt, decrypt: () => { throw new Error('keychain locked'); } }, loadBaileys: async () => fake.mod, delays: [5] });
+  await locked.connect();
+  assert.equal(locked.state, 'error');
+  assert.match(locked.snapshot().error, /still linked/);
+  assert.equal(fake.sockets.length, 1);
+  assert.deepEqual(fs.readFileSync(path.join(dir, 'creds.enc')), before);
+});
+
+test('unlink: late writes do not bring the old session back; offline, the user is told to remove it on the phone', async () => {
+  const fake = fakeBaileys();
+  const { c, dir } = await linked(fake);
+  const auth = c.auth;
+  await c.logout();
+  assert.equal(fake.sockets[0].loggedOut, true);
+  assert.equal(c.snapshot().error, null);
+  fs.mkdirSync(dir, { recursive: true }); // linking again
+  await auth.saveCreds();
+  await auth.state.keys.set({ session: { x: { k: 1 } } });
+  assert.deepEqual(fs.readdirSync(dir), []);
+
+  const off = await linked(fakeBaileys());
+  await off.c.disconnect();
+  await off.c.logout();
+  assert.equal(off.c.state, 'logged_out');
+  assert.match(off.c.snapshot().error, /Linked devices and remove/);
+});
+
 test('session replaced elsewhere stops instead of fighting over it', async () => {
   const fake = fakeBaileys();
   const { c } = client(fake);
