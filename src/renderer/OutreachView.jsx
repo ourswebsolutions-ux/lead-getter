@@ -1028,7 +1028,7 @@ function StepEditor({ index, step, disabled, onChange, onRemove, preview }) {
 // Which message the links and voice files go with (only when there is a choice).
 function SendWith({ draft, disabled, edit }) {
   const n = draft.templates.length;
-  if (n < 2) return null;
+  if (n < 2 || draft.aiWrite) return null; // AI mode: with the AI's message
   return (
     <label className="or-with">
       <span>With</span>
@@ -1200,7 +1200,7 @@ function Composer({ draft, disabled, edit, notify, preview, campaignId }) {
   const ai = Boolean(draft.aiWrite);
   async function previewAi() {
     setWriting(true);
-    const r = await api.outreachAiPreview(campaignId, draft.aiPrompt || '');
+    const r = await api.outreachAiPreview(campaignId, draft.aiPrompt || '', { links: draft.links.filter((l) => l.url.trim() || l.title.trim()), aiExtra: draft.aiExtra || [] });
     setWriting(false);
     if (r.ok) setAiPreview(r);
     else notify({ type: 'error', text: r.error });
@@ -1242,14 +1242,35 @@ function Composer({ draft, disabled, edit, notify, preview, campaignId }) {
                 </button>
               </div>
               <pre>{aiPreview.text}</pre>
+              {(aiPreview.own || []).map((t, i) => (
+                <pre key={i} className="or-ai-own-preview">{t}</pre>
+              ))}
             </div>
           )}
+        </section>
+      )}
+      {ai && (draft.aiExtra || []).length > 0 && (
+        <section className="panel or-ai-own" aria-label="Your messages">
+          <div className="or-card-head">
+            <h3>
+              <Icon name="chat" size={15} /> Your messages <span className="or-count">{draft.aiExtra.length}</span>
+            </h3>
+            <span className="muted small">Sent right after the AI’s message, as you write them. {'{name}'} and {'{business}'} are filled in.</span>
+          </div>
+          {draft.aiExtra.map((t, i) => (
+            <div key={i} className="or-ai-own-row">
+              <textarea rows={3} value={t} disabled={disabled} maxLength={1000} placeholder="e.g. Hamari website dekhiye, ya yahin reply karein." aria-label={`Your message ${i + 1}`} autoFocus={!t && i === draft.aiExtra.length - 1} onChange={(e) => edit({ aiExtra: draft.aiExtra.map((x, k) => (k === i ? e.target.value : x)) })} />
+              <button type="button" className="icon-btn danger" disabled={disabled} aria-label={`Remove your message ${i + 1}`} onClick={() => edit({ aiExtra: draft.aiExtra.filter((_, k) => k !== i) })}>
+                <Icon name="trash" size={14} />
+              </button>
+            </div>
+          ))}
         </section>
       )}
       {!ai && steps.map((step, i) => (
         <StepEditor key={i} index={i} step={step} disabled={disabled} onChange={(s) => setStep(i, s)} onRemove={i > 0 ? () => removeStep(i) : null} preview={preview?.messages?.[i]} />
       ))}
-      {!ai && <LinksSection draft={draft} disabled={disabled} edit={edit} />}
+      <LinksSection draft={draft} disabled={disabled} edit={edit} />
       <VoicesSection draft={draft} disabled={disabled} edit={edit} errors={errors} />
       <MediaSection draft={draft} disabled={disabled} edit={edit} />
       <div className="or-add-row" role="group" aria-label="Add to the campaign">
@@ -1258,11 +1279,14 @@ function Composer({ draft, disabled, edit, notify, preview, campaignId }) {
             <Icon name="plus" size={14} /> Add Message
           </button>
         )}
-        {!ai && (
-          <button type="button" className="btn" disabled={disabled || draft.links.length >= 10} onClick={() => edit({ links: [...draft.links, { title: '', url: '' }] })}>
-            <Icon name="link" size={14} /> Add Link
+        {ai && (
+          <button type="button" className="btn" disabled={disabled || (draft.aiExtra || []).length >= 5} onClick={() => edit({ aiExtra: [...(draft.aiExtra || []), ''] })}>
+            <Icon name="plus" size={14} /> Add Message
           </button>
         )}
+        <button type="button" className="btn" disabled={disabled || draft.links.length >= 10} onClick={() => edit({ links: [...draft.links, { title: '', url: '' }] })}>
+          <Icon name="link" size={14} /> Add Link
+        </button>
         <button type="button" className="btn" disabled={disabled || adding || draft.voices.length >= 10} onClick={addVoice}>
           <Icon name="audio" size={14} /> {adding ? 'Adding…' : 'Add Voice'}
         </button>

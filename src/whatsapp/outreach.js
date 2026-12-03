@@ -54,6 +54,7 @@ const DEFAULT_CONFIG = {
   voices: [], // [{ id, name, mime, size, ptt }], sent right after that message
   media: [], // [{ id, name, mime, size, kind: 'image' | 'document' }], sent after the voice files
   aiWrite: false, // one message per contact, written by the AI from aiPrompt and the business's details
+  aiExtra: [], // AI mode: the user's own messages ({name} / {business} allowed), sent right after the AI's message
   aiPrompt: '',
   // Who writes the AI messages: 'api' (the model chosen in Settings) or
   // 'claude' (Claude, from the lead's details and aiPrompt).
@@ -140,6 +141,9 @@ function isTimeout(err) {
   return /timed out|timeout/i.test(errorText(err));
 }
 
+// AI mode: up to 5 messages of the user's own, each up to 1000 characters.
+const cleanExtra = (list) => (Array.isArray(list) ? list : []).map((t) => String(t ?? '').replace(/\r\n/g, '\n').slice(0, 1000)).slice(0, 5);
+
 class Outreach extends EventEmitter {
   // store: OutreachStore; state: { get(key), set(key, value) } (app_state);
   // transport: { ready(accountId) -> bool, send(phone, text, accountId) -> Promise<{ id }>,
@@ -220,6 +224,7 @@ class Outreach extends EventEmitter {
     config.media = Array.isArray(config.media) ? config.media : [];
     config.aiWrite = Boolean(config.aiWrite);
     config.aiPrompt = typeof config.aiPrompt === 'string' ? config.aiPrompt : '';
+    config.aiExtra = cleanExtra(config.aiExtra);
     return { ...c, config };
   }
 
@@ -484,6 +489,7 @@ class Outreach extends EventEmitter {
     config.allowPrevious = Boolean(config.allowPrevious);
     config.aiWrite = Boolean(config.aiWrite);
     config.aiPrompt = String(config.aiPrompt || '').slice(0, 4000);
+    config.aiExtra = cleanExtra(config.aiExtra).filter((t) => t.trim()); // empty boxes are dropped
     config.writer = config.writer === 'claude' ? 'claude' : 'api';
     const fu = config.followups || {};
     config.followups = { on: fu.on === true, days: (Array.isArray(fu.days) ? fu.days : [3, 7]).map(Number).slice(0, 3) };
@@ -949,7 +955,7 @@ class Outreach extends EventEmitter {
       this.scheduleAfter(st, contact.phone, stage, at);
       if (exists) this.save(st);
       this.emit('sent', { campaignId: id, phone: contact.phone, stage, text, waId: res.id, test: cfg.test, at });
-      if (stage === (cfg.aiWrite ? 1 : cfg.attachStep) && (cfg.voices.length || cfg.media?.length)) await this.sendVoices(st, contact, stage, day);
+      if (stage === (cfg.aiWrite ? 1 : cfg.attachStep) && (cfg.voices.length || cfg.media?.length || (cfg.aiWrite && cfg.aiExtra.length))) await this.sendVoices(st, contact, stage, day);
     } catch (err) {
       const msg = errorText(err);
       if (err?.code === 'not_connected') {
@@ -1004,11 +1010,33 @@ class Outreach extends EventEmitter {
 
   // The voice files, right after their message: each reserved on its own
   // and never sent twice. A failed one is recorded and the next goes on.
+  // AI mode: the user's own messages come first, then the voice files.
   async sendVoices(st, contact, stage, day) {
     const cfg = st.config;
     let stopReason = null;
+    const extra = cfg.aiWrite && stage === 1 ? cfg.aiExtra : [];
+    for (const [i, own] of extra.entries()) {
+      const text = render({ text: own, fallback: '' }, this.values(contact));
+      if (!text) continue;
+      const partId = this.store.reserve({ campaignId: st.id, campaignName: st.name, phone: contact.phone, stage, part: i + 1, kind: 'text', body: text, test: cfg.test, day, now: this.clock() });
+      if (partId === null) continue; // already sent (or possibly sent) before
+      if (stopReason) {
+        this.store.markFailed(partId, stopReason);
+        continue;
+      }
+      try {
+        const res = cfg.test ? { id: `TEST-${partId}` } : await this.transport.send(contact.phone, text, cfg.accountId || 'primary');
+        this.store.markSent(partId, res.id, this.clock());
+      } catch (err) {
+        const msg = errorText(err);
+        this.store.markFailed(partId, isTimeout(err) ? `${msg} (it may still have been delivered)` : msg, isTimeout(err) ? 'unknown' : 'failed');
+        if (err?.code === 'not_connected' || isRestriction(err)) stopReason = `Not sent: ${msg}`;
+        this.emit('failed', { campaignId: st.id, phone: contact.phone, stage, error: `Your message ${i + 1}: ${msg}`, paused: null });
+      }
+    }
+    const base = extra.length;
     for (const [i, voice] of cfg.voices.entries()) {
-      const partId = this.store.reserve({ campaignId: st.id, campaignName: st.name, phone: contact.phone, stage, part: i + 1, kind: 'audio', body: voice.name, test: cfg.test, day, now: this.clock() });
+      const partId = this.store.reserve({ campaignId: st.id, campaignName: st.name, phone: contact.phone, stage, part: base + i + 1, kind: 'audio', body: voice.name, test: cfg.test, day, now: this.clock() });
       if (partId === null) continue; // already sent (or possibly sent) before
       if (stopReason) {
         this.store.markFailed(partId, stopReason);
@@ -1026,7 +1054,7 @@ class Outreach extends EventEmitter {
     }
     // Then the images and documents, each reserved on its own the same way.
     for (const [i, file] of (cfg.media || []).entries()) {
-      const partId = this.store.reserve({ campaignId: st.id, campaignName: st.name, phone: contact.phone, stage, part: cfg.voices.length + i + 1, kind: file.kind === 'image' ? 'image' : 'document', body: file.name, test: cfg.test, day, now: this.clock() });
+      const partId = this.store.reserve({ campaignId: st.id, campaignName: st.name, phone: contact.phone, stage, part: base + cfg.voices.length + i + 1, kind: file.kind === 'image' ? 'image' : 'document', body: file.name, test: cfg.test, day, now: this.clock() });
       if (partId === null) continue;
       if (stopReason) {
         this.store.markFailed(partId, stopReason);

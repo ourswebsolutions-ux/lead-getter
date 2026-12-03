@@ -391,3 +391,23 @@ test('paused while the AI writes: nothing is sent and the campaign stays paused;
   assert.equal(sent.length, 1);
   assert.equal(o.snapshot(id).name, 'Clothing');
 });
+
+test('AI mode: links go with the AI message, then the user\'s own messages (with {name} / {business}), each once', async () => {
+  const { o, cats, lead, sent, run } = world();
+  lead('Alpha Garments', '0300 1112223', cats.garments);
+  const id = o.categoryCampaign(cats.garments.id, 'Garments');
+  const r = o.configure(id, { test: false, aiWrite: true, aiPrompt: 'Offer a website.', quietStart: 0, quietEnd: 0, links: [{ title: 'Our work', url: 'https://axora.example/work' }], aiExtra: ['Assalam o Alaikum {name}, hamara portfolio dekhiye.', '   ', 'Reply YES for a free design for {business}.'] });
+  assert.ok(r.ok, r.error);
+  assert.equal(o.snapshot(id).config.aiExtra.length, 2, 'the empty box is dropped');
+  o.writer = async () => 'A personal message written by the AI.';
+  o.setCategoryEnabled(cats.garments.id, 'Garments', true);
+  assert.ok((await o.start(id, { acknowledge: true })).ok);
+  await run(2 * 60_000);
+  assert.equal(sent.length, 3);
+  assert.equal(sent[0].text, 'A personal message written by the AI.\n\n*Our work*\nhttps://axora.example/work');
+  assert.equal(sent[2].text, 'Reply YES for a free design for Alpha Garments.');
+  assert.match(sent[1].text, /^Assalam o Alaikum.*hamara portfolio dekhiye\.$/);
+  assert.equal(new Set(sent.map((s) => s.phone)).size, 1);
+  await run(10 * 60_000);
+  assert.equal(sent.length, 3, 'nothing sent twice');
+});

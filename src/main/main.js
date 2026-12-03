@@ -2061,9 +2061,13 @@ app.whenReady().then(() => {
   }));
   // Voice files: chosen on this computer, checked and copied into the app.
   // The AI's message for the first contact (or a sample lead), not kept.
-  handle('outreach:aiPreview', withCampaign(async (id, prompt) => {
+  handle('outreach:aiPreview', withCampaign(async (id, prompt, extra) => {
+    const { validateLinks, withLinks, render } = require('../whatsapp/templates');
     const st = outreach.load(id);
     if (typeof prompt === 'string') st.config.aiPrompt = prompt.slice(0, 4000);
+    // The links and own messages as they are in the editor (maybe unsaved).
+    const links = Array.isArray(extra?.links) ? validateLinks(extra.links.filter((l) => l && (String(l.url || '').trim() || String(l.title || '').trim()))).links || [] : st.config.links;
+    const own = Array.isArray(extra?.aiExtra) ? extra.aiExtra.map((t) => String(t ?? '').slice(0, 1000)).slice(0, 5) : st.config.aiExtra;
     if (!st.config.aiPrompt.trim()) return { ok: false, error: 'Write the prompt for the AI first.' };
     let contact = outreach.store.contacts(id).find((c) => c.state === 'queued') || outreach.store.contacts(id)[0];
     if (!contact && st.category) {
@@ -2073,7 +2077,9 @@ app.whenReady().then(() => {
     }
     if (!contact) return { ok: false, error: 'Add leads first: the AI writes for a real business.' };
     try {
-      return { ok: true, phone: contact.phone, text: await outreach.aiMessage(st, contact, { save: false }) };
+      const text = withLinks(await outreach.aiMessage(st, contact, { save: false }), links);
+      const values = outreach.values(contact);
+      return { ok: true, phone: contact.phone, text, own: own.map((t) => render({ text: t, fallback: '' }, values)).filter(Boolean) };
     } catch (err) {
       return { ok: false, error: `The AI could not write it: ${err.message}.` };
     }

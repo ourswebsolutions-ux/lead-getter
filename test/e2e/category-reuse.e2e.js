@@ -83,6 +83,22 @@ test('a category id given again: the new category opens its own campaign; the de
   await row('Cosmatic').locator('.campaign-item').click();
   await out.getByRole('heading', { name: 'Cosmatic', exact: true }).waitFor();
 
+  // AI mode keeps Add Message and Add Link: own messages after the AI's, links with it.
+  await out.getByRole('tab', { name: /^Messages/ }).click();
+  await out.getByRole('switch', { name: 'Write each message with AI' }).click();
+  await out.locator('.or-ai-prompt textarea').fill('Offer a website.');
+  await out.getByRole('group', { name: 'Add to the campaign' }).getByRole('button', { name: 'Add Message' }).click();
+  await out.getByRole('textbox', { name: 'Your message 1' }).fill('Hamara portfolio dekhiye {name}.');
+  await out.getByRole('group', { name: 'Add to the campaign' }).getByRole('button', { name: 'Add Link' }).click();
+  await out.getByLabel('Link 1 address').fill('https://axora.example');
+  await win.getByRole('region', { name: 'Unsaved changes' }).getByRole('button', { name: 'Save settings' }).click();
+  await win.locator('.toast').filter({ hasText: 'Campaign settings saved.' }).waitFor();
+  const saved = (await win.evaluate((i) => window.leadFinder.outreachState(i), opened.id)).config;
+  assert.equal(saved.aiWrite, true);
+  assert.deepEqual(saved.aiExtra, ['Hamara portfolio dekhiye {name}.']);
+  assert.deepEqual(saved.links, [{ title: '', url: 'https://axora.example/' }]);
+  await out.getByRole('textbox', { name: 'Your message 1' }).waitFor();
+
   // A new category never gets an old id again.
   const cats = await win.evaluate(() => window.leadFinder.listCategories());
   assert.deepEqual(cats.categories.map((c) => c.name).sort(), ['Cosmatic', 'Real Estate']);

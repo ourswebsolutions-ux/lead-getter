@@ -159,7 +159,7 @@ contextBridge.exposeInMainWorld('leadFinder', {
   outreachAudioPick: () => ipcRenderer.invoke('outreach:audioPick'),
   outreachAudioData: (id) => ipcRenderer.invoke('outreach:audioData', String(id ?? '')),
   filesPick: () => ipcRenderer.invoke('files:pick'),
-  outreachAiPreview: (id, prompt) => ipcRenderer.invoke('outreach:aiPreview', Number(id), prompt == null ? null : String(prompt)),
+  outreachAiPreview: (id, prompt, extra) => ipcRenderer.invoke('outreach:aiPreview', Number(id), prompt == null ? null : String(prompt), extra && typeof extra === 'object' ? { links: Array.isArray(extra.links) ? extra.links.slice(0, 10).map((l) => ({ title: String(l?.title ?? ''), url: String(l?.url ?? '') })) : undefined, aiExtra: Array.isArray(extra.aiExtra) ? extra.aiExtra.slice(0, 5).map(String) : undefined } : null),
   onOutreach: (cb) => subscribe('outreach:state', cb),
   onOutreachEvent: (cb) => subscribe('outreach:event', cb),
   // Email campaigns (SMTP accounts: passwords go in, never come back)
