@@ -35,6 +35,7 @@
 //   - live sending needs the user's explicit acknowledgement of WhatsApp's
 //     rules on automated messages. Test runs send nothing.
 
+const { isRetired, retiredKey, categoryOf, bornBefore } = require('../database/category-campaigns');
 const { EventEmitter } = require('node:events');
 const { DEFAULT_TEMPLATES, render, validateTemplates, normalizeTemplates, variationsOf, validateLinks, withLinks, isOptOut, cleanBusiness, extractName } = require('./templates');
 const { eligibleContacts, isVerified } = require('./eligibility');
@@ -328,29 +329,32 @@ class Outreach extends EventEmitter {
     return id;
   }
 
-  // names: Map(category key -> name now). A renamed category renames its
-  // campaign, unless the user named the campaign (config.ownName).
+  // names: Map(category key -> name, or { name, createdAt }), the
+  // categories that exist now. A renamed category renames its campaign,
+  // unless the user named the campaign (config.ownName). The campaign of a
+  // category that is gone is retired; so is one made before its category
+  // existed (it belonged to a deleted category whose id was given again).
   syncCategoryNames(names) {
     for (const c of this.store.campaigns()) {
-      if (!c.category) continue;
-      if (!names.has(c.category)) {
-        this.releaseCategory(c.category);
+      if (!c.category || isRetired(c.category)) continue;
+      const cat = categoryOf(names, c.category);
+      if (!cat || bornBefore(c.createdAt, cat.createdAt)) {
+        this.retire(c);
         continue;
       }
-      const name = names.get(c.category).slice(0, 60);
+      const name = cat.name.slice(0, 60);
       if (c.name === name || c.config.ownName) continue;
       this.store.renameCampaign(c.id, name);
       this.emit('change', { id: c.id });
     }
   }
 
-  // Its category is gone: stopped, kept under "Other campaigns".
-  releaseCategory(category) {
-    const c = this.store.campaignForCategory(category);
-    if (!c) return;
+  // Its category is gone: stopped and hidden (its sends stay in the history,
+  // so nobody it messaged is messaged again as new).
+  retire(c) {
     if (c.status !== 'stopped') this.stop(c.id);
     this.waiting.delete(c.id);
-    this.store.releaseCampaign(c.id);
+    this.store.setCampaignCategory(c.id, retiredKey(c.id));
     this.emit('change', { id: c.id });
   }
 
@@ -1090,7 +1094,7 @@ class Outreach extends EventEmitter {
     const now = this.clock();
     const day = dayOf(now);
     return {
-      campaigns: this.store.campaigns().map((c) => this.summary(c)),
+      campaigns: this.store.campaigns().filter((c) => !isRetired(c.category)).map((c) => this.summary(c)),
       categories: this.categoryStats(),
       acknowledged: this.acknowledged(),
       limits: LIMITS,

@@ -307,7 +307,7 @@ test('Settings are checked; a copy keeps the sequence; account switches and dail
   assert.equal(h.accounts.setLimits(h.acc.id, { dailyLimit: 0 }).ok, false);
 });
 
-test('a renamed category renames its email campaign; a deleted one releases it', async (t) => {
+test('a renamed category renames its email campaign; a deleted one, or one older than its category, is retired', async (t) => {
   const x = await setup(t);
   const c = x.campaigns;
   const { id } = c.categoryCampaign('1', 'Garments');
@@ -318,6 +318,18 @@ test('a renamed category renames its email campaign; a deleted one releases it',
   assert.equal(c.summary(id).name, 'Spring offer');
   assert.equal(c.summary(id).ownName, true);
   c.syncCategoryNames(new Map());
-  assert.equal(c.summary(id).category, null);
-  assert.notEqual(c.categoryCampaign('1', 'Dentists').id, id);
+  assert.match(c.summary(id).category, /^deleted:/);
+  assert.ok(!c.list().some((x) => x.id === id), 'not listed');
+  const fresh = c.categoryCampaign('1', 'Dentists').id;
+  assert.notEqual(fresh, id);
+  // Its category ("1") was made long after the campaign: an id given again.
+  c.syncCategoryNames(new Map([['1', { name: 'Cosmetics', createdAt: new Date(x.time.now + 86_400_000).toISOString() }]]));
+  assert.ok(!c.list().some((y) => y.id === fresh));
+  assert.notEqual(c.categoryCampaign('1', 'Cosmetics').id, fresh);
+  // A campaign released by 1.32.1 (no category, "· email") is hidden too; others stay.
+  const manual = c.create({ name: 'Newsletter' }).id;
+  c.db.prepare("INSERT INTO email_campaigns (name, status, subject, body, config, created_at, updated_at) VALUES ('Old · email', 'stopped', '', '', '{}', 1, 1)").run();
+  c.syncCategoryNames(new Map());
+  assert.deepEqual(c.list().filter((y) => !y.category).map((y) => y.name), ['Newsletter']);
+  void manual;
 });

@@ -1286,6 +1286,7 @@ function initWhatsApp() {
   });
   waAccounts.on('change', (list) => send('whatsapp:accounts', list));
   initChatsAndOutreach(cipher);
+  syncCampaignNames(); // WhatsApp campaigns exist only from here
   if (activation.active) waAccounts.reconnectSaved().catch(() => {});
   verifier = new WhatsAppVerifier({
     client: wa,
@@ -1386,10 +1387,22 @@ function waLastMessage(leadId) {
 // merged) are released: a new category may get its id, and would get its
 // old campaign with it.
 function syncCampaignNames() {
+  // Ids that campaigns name were given to categories: never given again.
+  try {
+    const keys = [...(outreach ? outreach.store.campaigns() : []), ...(email ? email.campaigns.ids().map((id) => email.campaigns.row(id)) : [])].map((c) => c?.category);
+    store.noteCategoryIds(keys.filter((k) => /^\d+$/.test(k || '')));
+  } catch (err) {
+    autoLog(`category ids not noted: ${err.message}`);
+  }
   const { categories } = store.listCategories();
-  const names = new Map([...categories.map((c) => [String(c.id), c.name]), ['none', 'Uncategorized']]);
-  outreach?.syncCategoryNames(names);
-  email?.campaigns.syncCategoryNames(names);
+  const names = new Map([...categories.map((c) => [String(c.id), { name: c.name, createdAt: c.createdAt }]), ['none', { name: 'Uncategorized', createdAt: null }]]);
+  for (const [what, fn] of [['WhatsApp', () => outreach?.syncCategoryNames(names)], ['email', () => email?.campaigns.syncCategoryNames(names)]]) {
+    try {
+      fn();
+    } catch (err) {
+      autoLog(`${what} category campaigns not updated: ${err.message}`);
+    }
+  }
 }
 
 async function renameCategory(id, name) {

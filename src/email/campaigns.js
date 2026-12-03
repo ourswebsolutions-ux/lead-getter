@@ -23,6 +23,7 @@
 // Everything is kept in the lead database, so campaigns, their progress and
 // their history survive restarts; running campaigns go on after a restart.
 
+const { isRetired, retiredKey, categoryOf, bornBefore } = require('../database/category-campaigns');
 const { EventEmitter } = require('node:events');
 const { isEmail } = require('./accounts');
 const { extractName, cleanBusiness } = require('../whatsapp/templates');
@@ -1618,27 +1619,34 @@ class EmailCampaigns extends EventEmitter {
 
   // names: Map(category key -> name now). A renamed category renames its
   // campaign, unless the user named the campaign (config.ownName).
+  // names: as Outreach.syncCategoryNames.
   syncCategoryNames(names) {
     for (const id of this.ids()) {
       const c = this.row(id);
-      if (!c.category) continue;
-      if (!names.has(c.category)) {
-        this.releaseCategory(c.category);
+      // Released by 1.32.1 (under "Other campaigns"): a category's campaign, hidden as retired.
+      if (!c.category && / · email$/.test(c.name) && !['running', 'paused'].includes(c.status) && !c.config.ownName) {
+        this.retire(c);
         continue;
       }
-      const name = `${names.get(c.category)} · email`.slice(0, 80);
+      if (!c.category || isRetired(c.category)) continue;
+      const cat = categoryOf(names, c.category);
+      if (!cat || bornBefore(c.createdAt, cat.createdAt)) {
+        this.retire(c);
+        continue;
+      }
+      const name = `${cat.name} · email`.slice(0, 80);
       if (c.name === name || c.config.ownName) continue;
       this.setFields(id, { name });
       this.emit('change', { id });
     }
   }
 
-  // Its category is gone: stopped, kept under "Other campaigns".
-  releaseCategory(key) {
-    const c = this.campaignForCategory(key);
-    if (!c) return;
-    this.db.prepare('UPDATE email_campaigns SET category = NULL WHERE id = ?').run(c.id);
+  // Its category is gone: stopped and hidden. What it sent stays recorded, so
+  // nobody it emailed is emailed again as new.
+  retire(c) {
+    this.db.prepare('UPDATE email_campaigns SET category = ? WHERE id = ?').run(retiredKey(c.id), c.id);
     if (['running', 'paused'].includes(c.status)) this.stop(c.id);
+    this.waiting.delete(c.id);
     this.emit('change', { id: c.id });
   }
 
@@ -1996,7 +2004,7 @@ class EmailCampaigns extends EventEmitter {
   }
 
   list() {
-    return this.ids().map((id) => this.summary(id));
+    return this.ids().filter((id) => !isRetired(this.row(id).category)).map((id) => this.summary(id));
   }
 
   snapshot(id, { recipients = 500 } = {}) {

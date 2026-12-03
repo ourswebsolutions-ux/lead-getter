@@ -300,7 +300,7 @@ test('uncategorized leads have their own switch; statuses OFF / Running / Paused
   assert.equal(w.o.categoryCampaign('none', 'Uncategorized'), r.id, 'one campaign per category');
 });
 
-test('a renamed category renames its campaign (not one the user named); a deleted one releases and stops it', () => {
+test('a renamed category renames its campaign (not one the user named); a deleted one retires (stops and hides) it', () => {
   const { o, db, cats } = world();
   const names = () => new Map([...db.listCategories().categories.map((c) => [String(c.id), c.name]), ['none', 'Uncategorized']]);
   const g = o.setCategoryEnabled(cats.garments.id, 'Garments', true).id;
@@ -314,15 +314,51 @@ test('a renamed category renames its campaign (not one the user named); a delete
   assert.equal(o.snapshot(r).name, 'My food list');
   assert.equal(o.overview().campaigns.find((c) => c.id === r).ownName, true);
 
-  // SQLite gives a deleted category's id to the next one.
   db.deleteCategory(cats.restaurants.id);
   o.syncCategoryNames(names());
   const next = db.ensureCategory('Dentists');
+  assert.notEqual(next.id, cats.restaurants.id, 'a deleted category\'s id is never given again');
   assert.notEqual(o.categoryCampaign(next.id, 'Dentists'), r, 'a new category never gets an old campaign');
-  assert.equal(o.snapshot(r).category, null);
+  assert.match(o.snapshot(r).category, /^deleted:/);
+  assert.ok(!o.overview().campaigns.some((c) => c.id === r), 'not listed anywhere');
   db.deleteCategory(cats.garments.id);
   o.syncCategoryNames(names());
   assert.equal(o.snapshot(g).status, 'stopped');
+  assert.ok(!o.overview().campaigns.some((c) => c.id === g));
+  o.syncCategoryNames(names());
+  assert.equal(o.store.campaigns().filter((c) => /^deleted:/.test(c.category)).length, 2, 'retired once, stays retired');
+});
+
+test('the screenshot case: a category deleted by an older version, its id given to a new category: the new one gets its own campaign', async () => {
+  const { o, db, cats, lead, clock } = world();
+  lead('Bureau One', '0300 1112223', cats.garments);
+  // "Marriage Bureau": switched on, running with its own messages.
+  db.renameCategory(cats.garments.id, 'Marriage Bureau');
+  const old = o.setCategoryEnabled(cats.garments.id, 'Marriage Bureau', true).id;
+  assert.ok((await o.start(old, { acknowledge: true })).ok);
+  assert.equal(o.snapshot(old).status, 'running');
+  // An older version deleted the category and gave its id to "Cosmetics" days later.
+  db.db.prepare('DELETE FROM categories WHERE id = ?').run(cats.garments.id);
+  const later = new Date(clock.t + 3 * 24 * 3600_000).toISOString();
+  db.db.prepare('INSERT INTO categories (id, name, name_key, created_at, last_used_at) VALUES (?, ?, ?, ?, ?)').run(cats.garments.id, 'Cosmetics', 'cosmetics', later, later);
+  assert.equal(o.categoryCampaign(cats.garments.id, 'Cosmetics'), old, 'before the fix: the old campaign');
+  clock.t += 3 * 24 * 3600_000 + 3600_000; // the user opens Lead Finder after that
+
+  const withDates = new Map([...db.listCategories().categories.map((c) => [String(c.id), { name: c.name, createdAt: c.createdAt }]), ['none', { name: 'Uncategorized', createdAt: null }]]);
+  o.syncCategoryNames(withDates);
+  assert.equal(o.snapshot(old).status, 'stopped', 'the old campaign sends nothing more');
+  assert.equal(o.snapshot(old).name, 'Marriage Bureau');
+  const fresh = o.categoryCampaign(cats.garments.id, 'Cosmetics');
+  assert.notEqual(fresh, old);
+  assert.equal(o.snapshot(fresh).name, 'Cosmetics');
+  assert.equal(o.snapshot(fresh).status, 'stopped');
+  assert.deepEqual(o.overview().campaigns.map((c) => c.id), [fresh], 'only the new campaign is listed (and selected by default)');
+  // A campaign made after its category is never touched.
+  o.syncCategoryNames(withDates);
+  assert.equal(o.categoryCampaign(cats.garments.id, 'Cosmetics'), fresh);
+  // Ids named by campaigns are noted, so they are not given again.
+  db.noteCategoryIds([String(cats.garments.id + 5)]);
+  assert.equal(db.ensureCategory('Shoes').id, cats.garments.id + 6);
 });
 
 test('paused while the AI writes: nothing is sent and the campaign stays paused; a rename during a send is kept', async () => {

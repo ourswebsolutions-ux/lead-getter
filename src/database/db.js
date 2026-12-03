@@ -77,6 +77,9 @@ function sleepSync(ms) {
   Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
 }
 
+// The highest category id ever given (deleted categories' ids are not reused).
+const LAST_CATEGORY_ID = 'categories.lastId';
+
 class LeadStore {
   constructor(file) {
     this.db = new DatabaseSync(file);
@@ -122,10 +125,10 @@ class LeadStore {
           keyword = COALESCE(keyword, :keyword), checked_at = :now, category_id = COALESCE(category_id, :category_id)
         WHERE id = :id`),
       categoryByKey: this.db.prepare('SELECT id, name FROM categories WHERE name_key = ?'),
-      insertCategory: this.db.prepare('INSERT INTO categories (name, name_key, created_at, last_used_at) VALUES (?, ?, ?, ?)'),
+      insertCategory: this.db.prepare('INSERT INTO categories (id, name, name_key, created_at, last_used_at) VALUES (?, ?, ?, ?, ?)'),
       touchCategory: this.db.prepare('UPDATE categories SET last_used_at = ? WHERE id = ?'),
       categories: this.db.prepare(`
-        SELECT c.id, c.name, COUNT(b.id) AS leadCount
+        SELECT c.id, c.name, c.created_at AS createdAt, COUNT(b.id) AS leadCount
         FROM categories c LEFT JOIN businesses b ON b.category_id = c.id AND b.qualified = 1
         GROUP BY c.id ORDER BY c.last_used_at DESC, c.name`),
       uncategorizedCount: this.db.prepare('SELECT COUNT(*) AS n FROM businesses WHERE qualified = 1 AND category_id IS NULL'),
@@ -897,16 +900,26 @@ class LeadStore {
         this.stmt.touchCategory.run(now, existing.id);
         return { id: existing.id, name: existing.name };
       }
-      const r = this.stmt.insertCategory.run(name, key, now, now);
-      return { id: Number(r.lastInsertRowid), name };
+      // A new id, never one a deleted category had: campaigns and filters
+      // that named the old one must not apply to the new one.
+      const id = Math.max(Number(this.db.prepare('SELECT MAX(id) AS m FROM categories').get().m) || 0, Number(this.getState(LAST_CATEGORY_ID)) || 0) + 1;
+      this.stmt.insertCategory.run(id, name, key, now, now);
+      this.setState(LAST_CATEGORY_ID, id);
+      return { id, name };
     });
   }
 
   listCategories() {
     return this.withRetry(() => ({
-      categories: this.stmt.categories.all().map((c) => ({ id: c.id, name: c.name, leadCount: c.leadCount })),
+      categories: this.stmt.categories.all().map((c) => ({ id: c.id, name: c.name, leadCount: c.leadCount, createdAt: c.createdAt })),
       uncategorized: this.stmt.uncategorizedCount.get().n,
     }));
+  }
+
+  // Ids already given to categories (deleted ones included), never given again.
+  noteCategoryIds(ids) {
+    const top = Math.max(0, ...ids.map(Number).filter(Number.isInteger));
+    if (top > (Number(this.getState(LAST_CATEGORY_ID)) || 0)) this.setState(LAST_CATEGORY_ID, top);
   }
 
   // Renames a category. If the new name matches another category (ignoring

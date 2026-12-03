@@ -204,9 +204,8 @@ class OutreachStore {
     this.db.prepare('UPDATE outreach_campaigns SET name = ? WHERE id = ?').run(name, id);
   }
 
-  // No longer a category's campaign.
-  releaseCampaign(id) {
-    this.db.prepare('UPDATE outreach_campaigns SET category = NULL WHERE id = ?').run(id);
+  setCampaignCategory(id, category) {
+    this.db.prepare('UPDATE outreach_campaigns SET category = ? WHERE id = ?').run(category, id);
   }
 
   saveCampaign(c, now = Date.now()) {
