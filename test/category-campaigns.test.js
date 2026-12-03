@@ -411,3 +411,133 @@ test('AI mode: links go with the AI message, then the user\'s own messages (with
   await run(10 * 60_000);
   assert.equal(sent.length, 3, 'nothing sent twice');
 });
+
+// --- categories waiting in the search queue -----------------------------------
+
+test('search queue: the category’s campaign shows as Queued, is set up first, and starts by itself when its search finds leads', async () => {
+  const w = world();
+  // Garments is running on the main account already.
+  w.lead('Ali Garments', '03001110001', w.cats.garments);
+  const g = w.o.categoryCampaign(String(w.cats.garments.id), 'Garments');
+  w.live(g);
+  assert.equal(w.on(w.cats.garments, 'Garments').ok, true);
+  await w.run(3 * MIN);
+  assert.equal(w.sent.length, 3);
+
+  // A search for a new category is added to the queue: its campaign appears at once, Queued.
+  const dentists = w.db.ensureCategory('Dentists');
+  const key = String(dentists.id);
+  const { id } = w.o.queueCategory(key, 'Dentists');
+  let row = w.o.overview().campaigns.find((c) => c.id === id);
+  assert.equal(row.display, 'queued');
+  assert.equal(row.status, 'stopped');
+  assert.equal(row.name, 'Dentists');
+  // Set up before any lead exists (messages, live mode).
+  const saved = w.o.campaign(id).configure({ test: false, quietStart: 23, quietEnd: 6, templates: [{ variations: [{ text: 'Salam {name}, dental clinic ke liye website?', fallback: 'Salam, dental clinic ke liye website?' }] }], attachStep: 1 });
+  assert.equal(saved.ok, true, saved.error);
+  assert.equal(w.o.overview().campaigns.find((c) => c.id === id).display, 'queued', 'saving keeps it queued');
+  // Switched ON with the same WhatsApp account: made ready, not started, and not refused for sharing it.
+  const armed = w.o.setCategoryEnabled(key, 'Dentists', true, { accountId: 'primary' });
+  assert.equal(armed.ok, true, armed.error);
+  assert.equal(armed.armed, true);
+  row = w.o.overview().campaigns.find((c) => c.id === id);
+  assert.equal(row.display, 'queued');
+  assert.equal(row.armed, true);
+  await w.run(60 * MIN);
+  assert.equal(w.sent.length, 3, 'nothing is sent before its search finds leads');
+
+  // Its search finds a lead (not yet confirmed on WhatsApp): the campaign starts and waits for it.
+  const D = w.lead('Smile Dental', '03001110021', dentists, null);
+  assert.equal(w.o.startQueued(key).ok, true);
+  row = w.o.overview().campaigns.find((c) => c.id === id);
+  assert.equal(row.status, 'running');
+  assert.equal(row.display, 'running', 'running (not Completed) while it waits for its first leads');
+  assert.equal(row.queued, false);
+  assert.equal(w.o.startQueued(key).ok, false, 'started once');
+  await w.run(5 * MIN);
+  assert.equal(w.o.snapshot(id).waiting, 'no_leads');
+  // WhatsApp confirms it: messaged in real time, from the account chosen.
+  w.db.setWhatsAppResult(D, 'available', 'baileys');
+  await w.run(70 * MIN);
+  const toD = w.sent.filter((s) => s.phone === D);
+  assert.equal(toD.length, 1);
+  assert.match(toD[0].text, /^Salam .*dental clinic ke liye website\?$/);
+  assert.equal(toD[0].account, 'primary');
+  // The two campaigns on one account take turns: never faster than one campaign.
+  const times = w.sent.map((s) => s.at).sort((a, b) => a - b);
+  assert.ok(toD[0].at - w.sent[2].at >= 30 * MIN, 'the account’s interval applies across its campaigns');
+  assert.ok(times.length >= 4);
+});
+
+test('search queue: a queued campaign that is not switched on never sends, and goes back to OFF when taken out of the queue', async () => {
+  const w = world();
+  const key = String(w.cats.restaurants.id);
+  const { id } = w.o.queueCategory(key, 'Restaurants');
+  w.live(id);
+  w.lead('Rehman Restaurant', '03001110005', w.cats.restaurants);
+  assert.equal(w.o.startQueued(key).ok, false, 'not switched on: it does not start');
+  await w.run(60 * MIN);
+  assert.equal(w.sent.length, 0);
+  assert.equal(w.o.overview().campaigns.find((c) => c.id === id).display, 'queued');
+  w.o.unqueueCategory(key);
+  assert.equal(w.o.overview().campaigns.find((c) => c.id === id).display, 'off');
+
+  // Switched on, then taken out of the queue: OFF, and its search's leads do not start it.
+  w.o.queueCategory(key, 'Restaurants');
+  assert.equal(w.o.setCategoryEnabled(key, 'Restaurants', true, { acknowledge: true }).armed, true);
+  w.o.unqueueCategory(key);
+  const row = w.o.overview().campaigns.find((c) => c.id === id);
+  assert.equal(row.display, 'off');
+  assert.equal(w.o.startQueued(key).ok, false);
+  await w.run(60 * MIN);
+  assert.equal(w.sent.length, 0);
+});
+
+test('search queue: a category that is already running just keeps picking up its new leads', () => {
+  const w = world();
+  const key = String(w.cats.garments.id);
+  const id = w.o.categoryCampaign(key, 'Garments');
+  w.live(id);
+  assert.equal(w.on(w.cats.garments, 'Garments').ok, true);
+  w.o.queueCategory(key, 'Garments');
+  const row = w.o.overview().campaigns.find((c) => c.id === id);
+  assert.equal(row.status, 'running');
+  assert.equal(row.queued, false);
+});
+
+test('search queue: switching on asks for WhatsApp’s rules first, and needs settings that can send', () => {
+  const w = world();
+  const key = String(w.cats.garments.id);
+  const { id } = w.o.queueCategory(key, 'Garments');
+  w.live(id);
+  const r = w.o.setCategoryEnabled(key, 'Garments', true, {});
+  assert.equal(r.ok, false);
+  assert.equal(r.needsAcknowledgement, true);
+  assert.equal(w.o.overview().campaigns.find((c) => c.id === id).armed, false);
+  // Settings that cannot send (edited behind its back): refused, with what to fix.
+  const st = w.o.load(id);
+  st.config.dailyCap = 0;
+  w.o.store.saveCampaign(st, w.clock.t);
+  const bad = w.o.setCategoryEnabled(key, 'Garments', true, { acknowledge: true });
+  assert.equal(bad.ok, false);
+  assert.match(bad.error, /Set up the campaign first/);
+});
+
+test('search queue: an armed campaign that cannot start when its leads come is left ready to Start, with the reason', () => {
+  const w = world();
+  const key = String(w.cats.garments.id);
+  const { id } = w.o.queueCategory(key, 'Garments');
+  w.live(id);
+  assert.equal(w.o.setCategoryEnabled(key, 'Garments', true, { acknowledge: true }).armed, true);
+  // The settings stopped being valid (the store was edited behind its back).
+  const st = w.o.load(id);
+  st.config.dailyCap = 0;
+  w.o.store.saveCampaign(st, w.clock.t);
+  const events = [];
+  w.o.on('event', (e) => events.push(e));
+  assert.equal(w.o.startQueued(key).ok, false);
+  const row = w.o.overview().campaigns.find((c) => c.id === id);
+  assert.equal(row.status, 'paused');
+  assert.equal(row.pauseReason, 'not_started');
+  assert.equal(events[0].type, 'queued_failed');
+});

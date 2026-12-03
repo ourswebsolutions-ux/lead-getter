@@ -58,6 +58,22 @@ contextBridge.exposeInMainWorld('leadFinder', {
   contactAdmin: (kind, text) => ipcRenderer.invoke('activation:contact', kind === 'call' ? 'call' : 'whatsapp', String(text ?? '')),
   onActivation: (callback) => subscribe('activation:status', callback),
   stopSearch: () => ipcRenderer.invoke('search:stop'),
+  // Search queue: searches that start one after another (Leads tab, the + button).
+  queueState: () => ipcRenderer.invoke('queue:state'),
+  queueAdd: (q) =>
+    ipcRenderer.invoke('queue:add', {
+      keyword: String(q?.keyword ?? ''),
+      category: String(q?.category ?? ''),
+      linkedin: String(q?.linkedin ?? ''),
+      location: String(q?.location ?? ''),
+      website: String(q?.website ?? 'without'),
+      findEmails: q?.findEmails === true,
+    }),
+  queueRemove: (id) => ipcRenderer.invoke('queue:remove', String(id ?? '')),
+  queueClear: () => ipcRenderer.invoke('queue:clear'),
+  queueResume: () => ipcRenderer.invoke('queue:resume'),
+  onQueue: (cb) => subscribe('queue:state', cb),
+  onQueueStarted: (cb) => subscribe('queue:started', cb),
   // Today's lead allowance (Monthly: 100 unique new leads a day, all sources together).
   quotaStatus: () => ipcRenderer.invoke('quota:status'),
   onQuotaState: (callback) => subscribe('quota:state', callback),

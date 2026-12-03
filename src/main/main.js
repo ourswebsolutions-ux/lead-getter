@@ -33,6 +33,7 @@ const { AppLock } = require('./applock');
 const { Activation } = require('./activation');
 const { Updater, fileLog } = require('./updater');
 const { Autopilot } = require('./autopilot');
+const { SearchQueue } = require('./search-queue');
 const automation = require('./automation');
 const autologon = require('./windows-autologon');
 const { Assistant } = require('./wa-assistant');
@@ -109,6 +110,7 @@ let interrupted = null; // last search, if the app ended while it was running
 // --- automation (Settings > Automation; see automation.js) ----------------------
 
 let autopilot = null; // continuous searches (autopilot.js)
+let searchQueue = null; // Leads tab searches waiting their turn (search-queue.js)
 let tray = null;
 let notifier = null;
 const AUTOMATION_PROFILE_DIR = () => path.join(app.getPath('userData'), 'chrome-automation');
@@ -524,9 +526,11 @@ function profileLabel(profile) {
 
 // --- search ----------------------------------------------------------------
 
-// rawKeyword/rawCategory: the Google Maps and Facebook search; rawLinkedIn:
-// LinkedIn's own search (its search bar). Only the sources switched on run.
-async function startSearch(rawKeyword, rawCategory, rawWebsite, rawLinkedIn, rawLocation = '', rawFindEmails = false) {
+// What a search would run with, checked against the sources switched on now
+// (nothing is saved or started): { ok, keyword, cat, linkedinKeyword,
+// linkedinLocation, linkedinLink, withMaps, withFacebook, withLinkedIn } or
+// { ok: false, error }. Also checks a search added to the queue.
+function checkSearch(rawKeyword, rawCategory, rawLinkedIn, rawLocation = '') {
   // The source switches above the Leads table, as they are now.
   const withMaps = mapsSearchOn();
   const withFacebook = facebookSearchOn();
@@ -564,20 +568,37 @@ async function startSearch(rawKeyword, rawCategory, rawWebsite, rawLinkedIn, raw
       if (cat.error) return { ok: false, error: cat.error };
     }
   }
+  return { ok: true, keyword, cat, linkedinKeyword, linkedinLocation, linkedinLink, withMaps, withFacebook, withLinkedIn };
+}
+
+// A search is running (from the Leads tab, the assistant or a continuous search).
+function searchBusy() {
+  return Boolean(search || autopilot?.active());
+}
+
+// rawKeyword/rawCategory: the Google Maps and Facebook search; rawLinkedIn:
+// LinkedIn's own search (its search bar). Only the sources switched on run.
+// A refusal says why, for the search queue: invalid (the search itself),
+// busy, or hold (the plan or today's lead limit).
+async function startSearch(rawKeyword, rawCategory, rawWebsite, rawLinkedIn, rawLocation = '', rawFindEmails = false) {
+  const checked = checkSearch(rawKeyword, rawCategory, rawLinkedIn, rawLocation);
+  if (!checked.ok) return { ...checked, invalid: true };
+  const { keyword, linkedinKeyword, linkedinLocation, linkedinLink, withMaps, withFacebook, withLinkedIn } = checked;
+  const cat = checked.cat;
   const websiteFilter = WEBSITE_FILTERS.has(rawWebsite) ? rawWebsite : 'without';
   const findEmails = rawFindEmails === true;
-  if (search || autopilot?.active()) return { ok: false, error: `A search is already running${autopilot?.active() ? ` ("${autopilot.active().keyword}")` : ''}. Click Stop Search first.` };
+  if (searchBusy()) return { ok: false, busy: true, error: `A search is already running${autopilot?.active() ? ` ("${autopilot.active().keyword}")` : ''}. Click Stop Search first.` };
   const plan = requirePlan();
-  if (!plan.ok) return plan;
+  if (!plan.ok) return { ...plan, hold: true };
   const allowance = requireLeadAllowance();
-  if (!allowance.ok) return allowance;
+  if (!allowance.ok) return { ...allowance, hold: true };
   const sources = [...(withMaps ? ['maps'] : []), ...(withFacebook ? ['facebook'] : []), ...(withLinkedIn ? ['linkedin'] : [])];
   // Saved (or matched to an existing spelling) before the search starts.
   let category;
   try {
     category = store.ensureCategory(cat.category);
   } catch (err) {
-    return { ok: false, error: `Could not save the category: ${err.message}` };
+    return { ok: false, invalid: true, error: `Could not save the category: ${err.message}` };
   }
 
   // Settings > Continuous search on: the same search, country after country
@@ -591,7 +612,7 @@ async function startSearch(rawKeyword, rawCategory, rawWebsite, rawLinkedIn, raw
     sendStatus({ state: 'connecting', phase: 'connection', step: 'connecting', keyword: `${keyword} in ${cont.countries[0]}`, category: category.name, sources, message: `Continuous search: ${cont.countries.join(' → ')}, then again` });
     return { ok: true, keyword, category, continuous: true };
   }
-  const r = launchSearch({ keyword, category, websiteFilter, findEmails, withMaps, withFacebook, withLinkedIn, linkedinKeyword, linkedinLocation, linkedinLink });
+  const r = launchSearch({ keyword, category, websiteFilter, findEmails, withMaps, withFacebook, withLinkedIn, linkedinKeyword, linkedinLocation, linkedinLink, limit: AUTO_LIMIT });
   return { ok: r.ok, keyword: r.keyword, category: r.category };
 }
 
@@ -679,6 +700,7 @@ function launchSearch({ keyword, category, websiteFilter, findEmails, withMaps, 
         send: (event, payload) => {
           if (event === 'status') return sendStatus(payload);
           send('leads:added', payload);
+          startQueuedCampaign(category.id);
           if (leadQuota) send('quota:state', leadQuota.status());
           verifier?.poke(); // check the new number on WhatsApp in the background
         },
@@ -740,6 +762,13 @@ function launchSearch({ keyword, category, websiteFilter, findEmails, withMaps, 
     }
     return outcome;
   })();
+  // The next search in the queue starts when this one ends.
+  search.promise
+    .then((o) => {
+      searchEndedFor(category.id);
+      searchQueue?.ended(o);
+    })
+    .catch(() => {});
   return { ok: true, keyword, category, promise: search.promise };
 }
 
@@ -1112,6 +1141,12 @@ function initChatsAndOutreach(cipher) {
   outreach.writerReady = () => Boolean(ai?.available());
   outreach.senderName = (accountId) => waAccounts?.list().find((a) => a.id === accountId)?.label || '';
   outreach.on('change', (e) => send('outreach:state', { id: e?.id ?? null }));
+  // A queued category's campaign started by itself (or could not).
+  outreach.on('event', (e) => {
+    send('outreach:event', e);
+    if (e.type === 'queued_started') notice(`queued-started-${e.id}`, 'Campaign started', `"${e.name}" found leads and started sending.`);
+    else if (e.type === 'queued_failed') notice(`queued-failed-${e.id}`, 'Campaign could not start', `"${e.name}": ${e.error}`);
+  });
   outreach.on('replied', (e) => send('outreach:event', { type: e.optOut ? 'opted_out' : 'replied', phone: e.phone }));
   // Replies (not opt-outs) go to the Inbox; the admin is told by email.
   outreach.on('replied', (e) => {
@@ -1287,6 +1322,7 @@ function initWhatsApp() {
   waAccounts.on('change', (list) => send('whatsapp:accounts', list));
   initChatsAndOutreach(cipher);
   syncCampaignNames(); // WhatsApp campaigns exist only from here
+  queueCampaigns();
   if (activation.active) waAccounts.reconnectSaved().catch(() => {});
   verifier = new WhatsAppVerifier({
     client: wa,
@@ -2108,7 +2144,16 @@ app.whenReady().then(() => {
     store.setState('lastSearch', { state: 'dismissed' });
     return { ok: true };
   });
-  handle('search:start', (keyword, category, website, linkedin, location, findEmails) => startSearch(keyword, category, website, linkedin, location, findEmails));
+  handle('search:start', async (keyword, category, website, linkedin, location, findEmails) => {
+    const r = await startSearch(keyword, category, website, linkedin, location, findEmails);
+    if (r.ok) searchQueue?.release(); // the queue follows a search the user started
+    return r;
+  });
+  handle('queue:state', () => searchQueue.state());
+  handle('queue:add', (raw) => searchQueue.add(raw || {}));
+  handle('queue:remove', (id) => searchQueue.remove(id));
+  handle('queue:clear', () => searchQueue.clear());
+  handle('queue:resume', () => searchQueue.resume());
   handle('search:stop', () => stopSearch());
   handle('maps:get', () => ({ on: mapsSearchOn() }));
   handle('maps:set', (on) => setMapsSearch(on));
@@ -2368,6 +2413,7 @@ app.whenReady().then(() => {
   });
 
   initAutopilot();
+  initSearchQueue();
   initEmailAndAI();
   try {
     syncCampaignNames();
@@ -2388,7 +2434,7 @@ app.whenReady().then(() => {
   if (automationSettings().autoResume) startBackgroundWork();
   if (process.env.LEAD_FINDER_SMOKE_TEST) return smokeTest(process.env.LEAD_FINDER_SMOKE_TEST);
 
-  updater = new Updater({ app, shell, isBusy: () => Boolean(search) || Boolean(outreach?.busy), send: (st) => send('update:status', st), log: fileLog(process.env.LEAD_FINDER_UPDATE_LOG || path.join(app.getPath('userData'), 'update.log')) });
+  updater = new Updater({ app, shell, isBusy: () => Boolean(search) || Boolean(searchQueue?.pending()) || Boolean(outreach?.busy), send: (st) => send('update:status', st), log: fileLog(process.env.LEAD_FINDER_UPDATE_LOG || path.join(app.getPath('userData'), 'update.log')) });
   handle('update:status', () => updater.status);
   handle('update:openDownload', () => updater.openDownload());
   if (process.env.LEAD_FINDER_NO_UPDATES !== '1') updater.start();
@@ -2721,6 +2767,78 @@ function sendLiveCounts() {
   send('autopilot:state', autopilotView());
 }
 
+// Searches added with the + next to Start Search: each starts when the one
+// before it ends (search-queue.js).
+function initSearchQueue() {
+  searchQueue = new SearchQueue({
+    store,
+    check: (q) => checkSearch(q.keyword, q.category, q.linkedin, q.location),
+    start: (q) => startSearch(q.keyword, q.category, q.website, q.linkedin, q.location, q.findEmails),
+    busy: () => searchBusy(),
+    onChange: (st) => send('queue:state', st),
+    // Its category (and the category's campaign, marked queued) is made now,
+    // so the campaign can be set up in Outreach before the search runs.
+    prepare: (q) => {
+      const c = checkSearch(q.keyword, q.category, q.linkedin, q.location);
+      if (!c.ok) return c;
+      let category;
+      try {
+        category = store.ensureCategory(c.cat.category);
+      } catch (err) {
+        return { ok: false, error: `Could not save the category: ${err.message}` };
+      }
+      try {
+        outreach?.queueCategory(String(category.id), category.name);
+      } catch (err) {
+        autoLog(`queue campaign: ${err.message}`);
+      }
+      return { ok: true, category: category.name, categoryId: category.id };
+    },
+    dropped: (q) => {
+      if (q.categoryId != null && !searchQueue?.hasCategory(q.categoryId)) outreach?.unqueueCategory(String(q.categoryId));
+    },
+    onStarted: (q, r) => send('queue:started', { ...q, category: r.category?.name || q.category }),
+    log: autoLog,
+  });
+  queueCampaigns();
+}
+
+// Every category in the search queue has its campaign, marked queued
+// (searches added while WhatsApp campaigns were not available yet).
+function queueCampaigns() {
+  if (!outreach || !searchQueue) return;
+  for (const q of searchQueue.state().items) {
+    if (q.categoryId == null) continue;
+    try {
+      if (store.listCategories().categories.some((c) => c.id === q.categoryId)) outreach.queueCategory(String(q.categoryId), q.category);
+    } catch (err) {
+      autoLog(`queue campaign: ${err.message}`);
+    }
+  }
+}
+
+// A lead was found in this category: its queued campaign (switched on) starts sending.
+function startQueuedCampaign(categoryId) {
+  if (!outreach || categoryId == null) return;
+  try {
+    outreach.startQueued(String(categoryId));
+  } catch (err) {
+    autoLog(`queue campaign: ${err.message}`);
+  }
+}
+
+// Its search ended: a queued campaign that was never switched on becomes an
+// ordinary (OFF) campaign, unless the category is in the queue again.
+function searchEndedFor(categoryId) {
+  if (!outreach || categoryId == null || searchQueue?.hasCategory(categoryId)) return;
+  try {
+    const found = outreach.store.campaignForCategory(String(categoryId));
+    if (found && found.status === 'stopped') outreach.unqueueCategory(String(categoryId));
+  } catch (err) {
+    autoLog(`queue campaign: ${err.message}`);
+  }
+}
+
 function initAutopilot() {
   autopilot = new Autopilot({
     store,
@@ -3049,6 +3167,7 @@ app.on('before-quit', (e) => {
   // Stop automation and detach from Chrome without closing it.
   tray?.destroy();
   // Continuous searches keep their place: the next start resumes them.
+  searchQueue?.shutdown();
   const pilot = autopilot?.shutdown();
   search?.controller.abort();
   podcastRun?.controller.abort();

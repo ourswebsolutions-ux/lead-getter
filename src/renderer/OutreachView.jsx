@@ -29,11 +29,13 @@ const WAITING = {
   nothing_due: 'Nothing due right now',
   other_campaign: 'Waiting: another campaign is messaging a lead',
   completed: 'Completed: new leads are added automatically',
+  no_leads: 'Waiting for leads: each one confirmed on WhatsApp is messaged as it comes',
   retry_later: 'Waiting to retry failed messages',
 };
-const DISPLAY = { off: 'OFF', running: 'Running', paused: 'Paused', completed: 'Completed' };
+const DISPLAY = { off: 'OFF', running: 'Running', paused: 'Paused', completed: 'Completed', queued: 'Queued' };
 const PAUSED = {
   not_started: 'Switched on: press Start to begin sending',
+  queued: 'Queued: starts by itself when its search finds leads',
   user: 'Paused',
   restricted: 'Paused: WhatsApp refused messages (possible restriction). Check your account before resuming.',
   ai: 'Paused: the AI could not write the messages. Check Settings > AI, then resume.',
@@ -616,7 +618,7 @@ function AccountDetails({ account: a, usedBy, notify, onClose }) {
   );
 }
 // Which WhatsApp account a campaign sends from: asked before it starts.
-function AccountPicker({ campaignName, accounts, usedBy, current, onCancel, onChoose, onAdd }) {
+function AccountPicker({ campaignName, accounts, usedBy, current, onCancel, onChoose, onAdd, queued = false }) {
   const connected = accounts.filter((a) => a.state === 'open');
   const free = connected.filter((a) => !usedBy(a.id, true));
   const [choice, setChoice] = useState(() => (free.find((a) => a.id === current) || free[0])?.id || null);
@@ -627,6 +629,7 @@ function AccountPicker({ campaignName, accounts, usedBy, current, onCancel, onCh
           <span className="composer-icon neutral"><Icon name="chat" /></span>
           <div>
             <strong>Send “{campaignName}” from</strong>
+            {queued && <span className="muted small">It starts by itself when its search finds leads, and takes turns with this account’s other campaigns.</span>}
           </div>
           <button type="button" className="icon-btn" aria-label="Close" onClick={onCancel}><Icon name="x" /></button>
         </header>
@@ -654,7 +657,7 @@ function AccountPicker({ campaignName, accounts, usedBy, current, onCancel, onCh
         <div className="dl-pair-actions">
           <button type="button" className="btn" onClick={onCancel}>Cancel</button>
           <button type="button" className="btn btn-primary" disabled={!choice} onClick={() => onChoose(choice)}>
-            <Icon name="play" /> Start
+            <Icon name="play" /> {queued ? 'Start with its search' : 'Start'}
           </button>
         </div>
       </div>
@@ -1422,7 +1425,9 @@ export default function OutreachView({ notify, hidden }) {
 
   // The campaign using an account (live, running or paused), for labels and the picker.
   const usedBy = (accountId, excludeSelected = false) => {
-    const c = (overview?.campaigns || []).find((x) => !x.test && ['running', 'paused'].includes(x.status) && (x.accountId || 'primary') === accountId && !(excludeSelected && picker2 && x.id === picker2.campaign));
+    // Campaigns from the search queue share their account (they take turns), so they never block it.
+    if (excludeSelected && picker2?.shared) return null;
+    const c = (overview?.campaigns || []).find((x) => !x.test && !x.shared && ['running', 'paused'].includes(x.status) && (x.accountId || 'primary') === accountId && !(excludeSelected && picker2 && x.id === picker2.campaign));
     return c ? `used by ${c.name}` : null;
   };
   const accountName = (id) => accounts.find((a) => a.id === (id || 'primary'))?.label || 'WhatsApp';
@@ -1461,14 +1466,16 @@ export default function OutreachView({ notify, hidden }) {
   async function toggleCategory(key, on, acknowledge = false, accountId = null) {
     // The campaign as it is now (its mode may have just changed).
     const existing = on && !accountId ? ((await api.outreachOverview())?.campaigns || overview.campaigns).find((c) => c.category === key) : null;
-    if (existing && !existing.test) return setPicker2({ campaign: existing.id, name: existing.name, category: key, current: existing.accountId });
+    if (existing && !existing.test) return setPicker2({ campaign: existing.id, name: existing.name, category: key, current: existing.accountId, shared: existing.shared, queued: existing.queued && existing.status === 'stopped' });
     setToggling(key);
     try {
       let r = await api.outreachSetCategory(key, on, acknowledge, accountId || undefined);
       // Switching on only switches the category on (paused). From the
       // account window, its Start button starts it (with the user's yes to
       // WhatsApp's rules).
-      if (r.ok && on && accountId && r.id) r = { ...(await api.outreachStart(r.id, acknowledge, accountId)), id: r.id };
+      // A queued category is only made ready: it starts with its search.
+      if (r.ok && on && accountId && r.id && !r.armed) r = { ...(await api.outreachStart(r.id, acknowledge, accountId)), id: r.id };
+      if (r.ok && r.armed) notify({ type: 'ok', text: 'Ready: this campaign starts by itself when its search finds leads.' });
       if (!r.ok && r.needsAcknowledgement) {
         setAck({ category: key, accountId });
         return;
@@ -1514,7 +1521,7 @@ export default function OutreachView({ notify, hidden }) {
   const paused = snap?.status === 'paused';
   const live = draft ? !draft.test : false;
   const counts = contacts.reduce((m, c) => ((m[c.state] = (m[c.state] || 0) + 1), m), {});
-  const statusText = !snap ? '' : running ? WAITING[snap.waiting] || 'Running' : paused ? PAUSED[snap.pauseReason] || 'Paused' : PAUSED[snap.pauseReason] || 'Not running';
+  const statusText = !snap ? '' : running ? WAITING[snap.waiting] || 'Running' : paused ? PAUSED[snap.pauseReason] || 'Paused' : snap.config?.queued ? 'Queued: set up the messages, then switch it on and choose the WhatsApp account. It starts by itself when its search finds leads.' : PAUSED[snap.pauseReason] || 'Not running';
   const names = overview.campaigns.filter((c) => confirm?.ids.includes(c.id)).map((c) => c.name);
   const account = snap ? accounts.find((x) => x.id === (snap.config.accountId || 'primary')) : null;
   const reached = contacts.filter((c) => c.stage > 0).length;
@@ -1859,6 +1866,7 @@ export default function OutreachView({ notify, hidden }) {
       {picker2 && (
         <AccountPicker
           campaignName={picker2.name}
+          queued={picker2.queued}
           accounts={accounts}
           usedBy={usedBy}
           current={picker2.current}

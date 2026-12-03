@@ -72,7 +72,7 @@ function upsertMany(list, batch) {
 
 // --- Category field with saved-category suggestions -----------------------------
 
-function CategoryInput({ value, onChange, categories, disabled }) {
+function CategoryInput({ value, onChange, categories, disabled, id = 'cat', label }) {
   const [open, setOpen] = useState(false);
   const [active, setActive] = useState(-1);
   const typed = value.replace(/\s+/g, ' ').trim().toLocaleLowerCase();
@@ -97,10 +97,11 @@ function CategoryInput({ value, onChange, categories, disabled }) {
         <Icon name="tag" />
       </span>
       <input
-        id="cat"
+        id={id}
         role="combobox"
+        aria-label={label}
         aria-expanded={show}
-        aria-controls="cat-list"
+        aria-controls={`${id}-list`}
         aria-autocomplete="list"
         autoComplete="off"
         value={value}
@@ -134,7 +135,7 @@ function CategoryInput({ value, onChange, categories, disabled }) {
         }}
       />
       {show && (
-        <ul className="suggestions" id="cat-list" role="listbox">
+        <ul className="suggestions" id={`${id}-list`} role="listbox">
           {matches.map((c, i) => (
             <li
               key={c.id}
@@ -607,6 +608,14 @@ export default function App({ onLock }) {
   const [composeLead, setComposeLead] = useState(null);
   const [websiteFilter, setWebsiteFilter] = useState('without'); // for the next search
   const [findEmails, setFindEmails] = useState(false); // Google Maps: read each lead's website for emails
+  // Search queue: searches written while one runs, started one after another (the + button).
+  const [queue, setQueue] = useState({ items: [], held: false, reason: '' });
+  const [queueOpen, setQueueOpen] = useState(false);
+  const [qKeyword, setQKeyword] = useState('');
+  const [qCategory, setQCategory] = useState('');
+  const [qLinkedIn, setQLinkedIn] = useState('');
+  const [qLocation, setQLocation] = useState('');
+  const [qWebsite, setQWebsite] = useState('without');
   const [siteView, setSiteView] = useState('all'); // table: all | without | with
   const [waView, setWaView] = useState('all'); // all | available | unavailable (WhatsApp's own check)
   const [campaignView, setCampaignView] = useState('all'); // all | seen | unseen
@@ -880,6 +889,19 @@ export default function App({ onLock }) {
     api.linkedinSettings().then((r) => r && setLiSettings(r)).catch(() => {});
     const offStatus = api.onStatus(setStatus);
     const offSummary = api.onSummary(setSummary);
+    api.queueState().then((q) => q && setQueue(q)).catch(() => {});
+    const offQueue = api.onQueue(setQueue);
+    // A search from the queue started: the form shows it, as if typed there.
+    const offQueueStarted = api.onQueueStarted((q) => {
+      setKeyword(q.keyword || '');
+      setCategory(q.category || '');
+      if (q.linkedin) setLiKeyword(q.linkedin);
+      setLiLocation(q.location || '');
+      setWebsiteFilter(q.website || 'without');
+      setInterrupted(null);
+      setSummary(null);
+      loadCategories();
+    });
     api.whatsappState().then(setWa).catch(() => {});
     api.activationStatus().then(setPlan).catch(() => {});
     const offPlan = api.onActivation(setPlan);
@@ -911,6 +933,8 @@ export default function App({ onLock }) {
     return () => {
       offStatus();
       offSummary();
+      offQueue();
+      offQueueStarted();
       offWa();
       offPlan();
       window.removeEventListener('lead-finder:plan-needed', onPlanNeeded);
@@ -946,6 +970,34 @@ export default function App({ onLock }) {
     anySource &&
     (!mainSearch || (keyword.trim().length >= 2 && formatCategory(category).length >= 2)) &&
     (!linkedinOn || (linkMode ? linkOk : liKeyword.trim().length >= 2 || connectionsOnly));
+
+  // The queue's form: the same fields as the search, usable while a search runs.
+  const qLinkOk = /^(https?:\/\/)?([\w-]+\.)*linkedin\.com\//i.test(qLinkedIn.trim());
+  const canQueue =
+    anySource &&
+    (!mainSearch || (qKeyword.trim().length >= 2 && formatCategory(qCategory).length >= 2)) &&
+    (!linkedinOn || (linkMode ? qLinkOk : qLinkedIn.trim().length >= 2 || connectionsOnly));
+
+  async function addToQueue(e) {
+    e.preventDefault();
+    const cat = formatCategory(qCategory);
+    const res = await api
+      .queueAdd({ keyword: qKeyword, category: cat, linkedin: qLinkedIn, location: linkedinOn && liSettings.modes.people ? qLocation : '', website: qWebsite, findEmails: mapsOn && findEmails })
+      .catch((err) => ({ ok: false, error: err.message }));
+    if (!res.ok) return notify({ type: 'error', text: res.error });
+    setQueue(res.state);
+    loadCategories(); // its category is saved now (and its campaign is in Outreach)
+    setQKeyword('');
+    setQCategory('');
+    setQLinkedIn('');
+    notify({ type: 'ok', text: `${active ? `Added to the queue (number ${res.state.items.length}). It starts by itself when the searches before it end.` : 'Added to the queue. Starting now.'} Its campaign is in Outreach as Queued: set it up there.` });
+  }
+
+  async function queueAction(fn) {
+    const res = await fn().catch((err) => ({ ok: false, error: err.message }));
+    if (res?.ok) setQueue(res.state);
+    else if (res?.error) notify({ type: 'error', text: res.error });
+  }
 
   async function toggleMaps() {
     const next = !mapsOn;
@@ -1329,8 +1381,109 @@ export default function App({ onLock }) {
               <button type="button" className="btn" onClick={() => api.stopSearch()} disabled={!active || status.state === 'stopping'}>
                 <Icon name="stop" /> Stop Search
               </button>
+              <button
+                type="button"
+                className={`btn btn-icon queue-toggle ${queueOpen ? 'on' : ''}`}
+                onClick={() => setQueueOpen((o) => !o)}
+                aria-expanded={queueOpen}
+                aria-label="Add a search to the queue"
+                title="Add more searches: each one starts by itself when the one before it ends"
+              >
+                <Icon name="plus" />
+                {queue.items.length > 0 && <span className="queue-count">{queue.items.length}</span>}
+              </button>
             </div>
           </form>
+          {(queueOpen || queue.items.length > 0 || queue.reason) && (
+            <div className="search-queue" role="region" aria-label="Search queue">
+              {queueOpen && (
+                <form className="search queue-add" onSubmit={addToQueue}>
+                  {mainSearch && (
+                    <div className="field grow">
+                      <label htmlFor="q-kw">Next search keyword</label>
+                      <div className="input-wrap">
+                        <span className="field-icon">
+                          <Icon name="search" />
+                        </span>
+                        <input id="q-kw" value={qKeyword} onChange={(e) => setQKeyword(e.target.value)} placeholder="e.g. Dentist in Karachi" maxLength={120} autoFocus />
+                      </div>
+                    </div>
+                  )}
+                  {linkedinOn && (
+                    <div className="field grow">
+                      <label htmlFor="q-li">{linkMode ? 'LinkedIn page link' : 'LinkedIn search'}</label>
+                      <div className="input-wrap">
+                        <span className="field-icon">
+                          <Icon name="search" />
+                        </span>
+                        <input id="q-li" value={qLinkedIn} onChange={(e) => setQLinkedIn(e.target.value)} placeholder={linkMode ? 'Paste the LinkedIn page link here' : connectionsOnly ? 'Not needed for My connections' : 'e.g. SEO'} maxLength={linkMode ? 2000 : 120} />
+                      </div>
+                    </div>
+                  )}
+                  {linkedinOn && !linkMode && liSettings.modes.people && (
+                    <div className="field li-loc">
+                      <label htmlFor="q-loc">Location</label>
+                      <input id="q-loc" value={qLocation} onChange={(e) => setQLocation(e.target.value)} placeholder="e.g. USA" maxLength={80} />
+                    </div>
+                  )}
+                  <div className="field cat">
+                    <label htmlFor="q-cat">{mainSearch ? 'Category' : 'Category (optional)'}</label>
+                    <CategoryInput id="q-cat" value={qCategory} onChange={setQCategory} categories={catData.categories} />
+                  </div>
+                  {mapsOn && (
+                    <div className="field site">
+                      <label htmlFor="q-site">Website</label>
+                      <select id="q-site" className="site-select" value={qWebsite} onChange={(e) => setQWebsite(e.target.value)}>
+                        {Object.entries(WEBSITE_LABELS).map(([v, t]) => (
+                          <option key={v} value={v}>
+                            {t}
+                          </option>
+                        ))}
+                      </select>
+                    </div>
+                  )}
+                  <div className="buttons">
+                    <button type="submit" className="btn btn-primary" disabled={!canQueue}>
+                      <Icon name="plus" /> Add to queue
+                    </button>
+                  </div>
+                </form>
+              )}
+              {queue.reason && <p className={`queue-note ${queue.held ? 'held' : ''}`}>{queue.reason}</p>}
+              {queue.items.length > 0 && (
+                <div className="queue-list">
+                  <span className="muted">Up next</span>
+                  <ol>
+                    {queue.items.map((q, i) => (
+                      <li key={q.id} className="queue-item">
+                        <span className="queue-num">{i + 1}</span>
+                        <span className="queue-text" title={[q.keyword, q.linkedin && `LinkedIn: ${q.linkedin}`, q.location, q.category && `Category: ${q.category}`].filter(Boolean).join(' · ')}>
+                          <strong>{q.keyword || q.linkedin || 'LinkedIn connections'}</strong>
+                          {q.category && <span className="muted"> · {q.category}</span>}
+                        </span>
+                        <button type="button" className="icon-btn" aria-label={`Remove ${q.keyword || q.linkedin || 'search'} from the queue`} title="Remove from the queue" onClick={() => queueAction(() => api.queueRemove(q.id))}>
+                          <Icon name="x" size={13} />
+                        </button>
+                      </li>
+                    ))}
+                  </ol>
+                  {queue.held && !active && (
+                    <button type="button" className="btn btn-sm btn-primary" onClick={() => queueAction(() => api.queueResume())}>
+                      <Icon name="play" size={13} /> Start next
+                    </button>
+                  )}
+                  {queue.held && active && (
+                    <button type="button" className="btn btn-sm" onClick={() => queueAction(() => api.queueResume())} title="Go on with the queue when the search running now ends">
+                      Continue after this search
+                    </button>
+                  )}
+                  <button type="button" className="btn btn-sm" onClick={() => queueAction(() => api.queueClear())}>
+                    Clear queue
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
           {quota?.reached && (
             <div className="quota-banner" role="alert">
               <span>{quota.message}</span>

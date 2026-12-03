@@ -363,6 +363,87 @@ class Outreach extends EventEmitter {
     this.emit('change', { id: c.id });
   }
 
+  // --- categories waiting in the search queue ----------------------------------
+  //
+  // A search added to the Leads tab's queue makes its category's campaign at
+  // once, marked queued, so its messages and settings can be prepared before
+  // any lead exists. Switched ON (armed: the WhatsApp account chosen), it
+  // starts by itself when its search finds the first leads, and sends them
+  // in real time. Queued campaigns share their WhatsApp account with the
+  // account's other campaigns: they take turns, and the account never sends
+  // faster than one campaign would (runLane, spaceOthers).
+
+  // The live campaign already using this campaign's account (shared ones neither block nor are blocked).
+  otherOnAccount(st) {
+    if (st.config.shared) return null;
+    const mine = st.config.accountId || 'primary';
+    return (
+      this.store.campaigns().find((c) => {
+        if (c.id === st.id || !['running', 'paused'].includes(c.status)) return false;
+        const o = this.load(c.id).config;
+        return !o.test && !o.shared && (o.accountId || 'primary') === mine;
+      }) || null
+    );
+  }
+
+  queueCategory(category, name) {
+    const id = this.categoryCampaign(category, name);
+    const st = this.load(id);
+    // Already on (running or switched on): it picks up the new leads by itself.
+    if (st.status !== 'stopped' || st.config.queued) return { ok: true, id };
+    st.config.queued = true;
+    st.config.shared = true;
+    this.save(st);
+    return { ok: true, id };
+  }
+
+  // Taken out of the search queue before it ran: back to an ordinary campaign, OFF.
+  unqueueCategory(category) {
+    const found = this.store.campaignForCategory(String(category));
+    if (!found) return { ok: true };
+    const st = this.load(found.id);
+    if (!st.config.queued) return { ok: true };
+    st.config.queued = false;
+    st.config.shared = false;
+    if (st.status === 'paused' && st.pauseReason === 'queued') {
+      st.status = 'stopped';
+      st.pauseReason = null;
+    }
+    this.save(st);
+    return { ok: true };
+  }
+
+  arm(st, { acknowledge = false } = {}) {
+    const errors = Outreach.checkConfig(st.config);
+    if (errors.length) return { ok: false, id: st.id, error: `Set up the campaign first: ${errors.join(' ')}` };
+    if (!st.config.test && !this.acknowledged() && !acknowledge) return { ok: false, id: st.id, error: 'Confirm that you accept WhatsApp’s rules on automated messages before sending for real.', needsAcknowledgement: true };
+    if (!st.config.test && !this.acknowledged()) this.state.set(ACK_KEY, this.clock());
+    st.status = 'paused';
+    st.pauseReason = 'queued';
+    this.save(st);
+    this.syncQueue(st.id, this.clock(), true);
+    return { ok: true, id: st.id, armed: true, snapshot: this.snapshot(st.id) };
+  }
+
+  // Its search found leads: an armed queued campaign starts sending.
+  startQueued(category) {
+    const found = this.store.campaignForCategory(String(category));
+    if (!found) return { ok: false };
+    const st = this.load(found.id);
+    if (!st.config.queued || st.status !== 'paused' || st.pauseReason !== 'queued') return { ok: false };
+    st.config.queued = false;
+    this.save(st);
+    const r = this.start(st.id);
+    if (!r.ok) {
+      const back = this.load(st.id);
+      back.status = 'paused';
+      back.pauseReason = 'not_started';
+      this.save(back);
+      this.emit('event', { type: 'queued_failed', id: st.id, name: st.name, error: r.error });
+    } else this.emit('event', { type: 'queued_started', id: st.id, name: st.name });
+    return r;
+  }
+
   setCategoryEnabled(category, name, on, opts = {}) {
     const id = this.categoryCampaign(category, name);
     if (!on) {
@@ -377,9 +458,12 @@ class Outreach extends EventEmitter {
       if (this.transport.hasAccount && !this.transport.hasAccount(opts.accountId)) return { ok: false, error: 'That WhatsApp account is no longer connected to Lead Finder.' };
       st.config.accountId = String(opts.accountId).slice(0, 40);
     }
+    // A category waiting in the search queue: ON gets it ready; it starts
+    // by itself when its search finds leads (startQueued).
+    if (st.config.queued && st.status === 'stopped') return this.arm(st, opts);
     // One active campaign per WhatsApp account (as when starting).
     if (!st.config.test) {
-      const other = this.store.campaigns().find((c) => c.id !== id && ['running', 'paused'].includes(c.status) && !this.load(c.id).config.test && (this.load(c.id).config.accountId || 'primary') === (st.config.accountId || 'primary'));
+      const other = this.otherOnAccount(st);
       if (other) return { ok: false, error: `This WhatsApp account is already used by the campaign “${other.name}”. Choose another account, or stop that campaign first.`, accountInUse: true };
     }
     if (st.status !== 'running' && st.status !== 'paused') {
@@ -455,6 +539,9 @@ class Outreach extends EventEmitter {
     const st = this.load(id);
     if (st.status === 'running') return { ok: false, error: 'Pause the campaign before changing its settings.' };
     const config = { ...st.config, ...patch };
+    // Set by the search queue only.
+    config.queued = Boolean(st.config.queued);
+    config.shared = Boolean(st.config.shared);
     config.templates = normalizeTemplates(config.templates);
     for (const k of ['interval', 'dailyCap', 'quietStart', 'quietEnd']) config[k] = Number(config[k]);
     // Messages removed: the links and voice files move to the last one left.
@@ -533,7 +620,7 @@ class Outreach extends EventEmitter {
     if (!st.category && !this.store.contacts(id).some((c) => ['queued', 'active'].includes(c.state))) return { ok: false, error: 'Add verified leads to the campaign first.' };
     // One active campaign per WhatsApp account (campaigns on different accounts run in parallel).
     if (!st.config.test) {
-      const other = this.store.campaigns().find((c) => c.id !== id && ['running', 'paused'].includes(c.status) && !this.load(c.id).config.test && (this.load(c.id).config.accountId || 'primary') === st.config.accountId);
+      const other = this.otherOnAccount(st);
       if (other) return { ok: false, error: `This WhatsApp account is already used by the campaign “${other.name}”. Choose another account, or stop that campaign first.`, accountInUse: true };
     }
     if (!st.config.test && !this.acknowledged() && !acknowledge) return { ok: false, error: 'Confirm that you accept WhatsApp’s rules on automated messages before sending for real.', needsAcknowledgement: true };
@@ -844,7 +931,7 @@ class Outreach extends EventEmitter {
           this.save(st);
         }
         // A category campaign stays on and waits for new leads.
-        this.setWaiting(id, pick.reason === 'done' ? 'completed' : pick.reason);
+        this.setWaiting(id, pick.reason === 'done' ? (this.store.contacts(id).length ? 'completed' : 'no_leads') : pick.reason);
         continue;
       }
       await this.sendOne(pick, st);
@@ -1113,9 +1200,11 @@ class Outreach extends EventEmitter {
     const waiting = c.status === 'running' ? this.waiting.get(c.id) || null : null;
     // OFF / Paused / Running / Completed (on, everything sent; new leads
     // are still picked up).
-    const display = c.status === 'stopped' ? 'off' : c.status === 'paused' ? 'paused' : !work && c.category ? 'completed' : 'running';
     const cfg = this.load(c.id).config;
-    return { id: c.id, name: c.name, ownName: Boolean(cfg.ownName), category: c.category, status: c.status, display, pauseReason: c.pauseReason, test: Boolean(cfg.test), accountId: cfg.accountId, interval: cfg.interval, nextDueAt: c.nextDueAt || null, contacts: contacts.length, counts, waiting, retriesDue: contacts.filter((x) => x.state === 'failed' && x.retryAt && x.retryAt <= now).length };
+    const armed = c.status === 'paused' && c.pauseReason === 'queued';
+    // Running with no contacts yet (its search is still finding leads): Running, not Completed.
+    const display = cfg.queued && (c.status === 'stopped' || armed) ? 'queued' : c.status === 'stopped' ? 'off' : c.status === 'paused' ? 'paused' : !work && c.category && contacts.length ? 'completed' : 'running';
+    return { id: c.id, name: c.name, ownName: Boolean(cfg.ownName), queued: Boolean(cfg.queued), armed, shared: Boolean(cfg.shared), category: c.category, status: c.status, display, pauseReason: c.pauseReason, test: Boolean(cfg.test), accountId: cfg.accountId, interval: cfg.interval, nextDueAt: c.nextDueAt || null, contacts: contacts.length, counts, waiting, retriesDue: contacts.filter((x) => x.state === 'failed' && x.retryAt && x.retryAt <= now).length };
   }
 
   overview() {
